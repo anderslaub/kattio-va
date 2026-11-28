@@ -73,13 +73,18 @@ async def test_relay(hass: HomeAssistant, hass_ws_client, hass_admin_user) -> No
         # listening, turn 1, 100 ms of audio: split into 40 ms packets, the first one starts the session
         audio = bytes(range(256)) * 12 + bytes(128)
         await ws.send_bytes(bytes([handler, 4, 1]) + audio)
-        await service.wait(3)
-        first = service.packets[0][0]
-        assert first[:4] == b"KTS2"
+        await service.wait(4)
+        kts = [p for p, _ in service.packets if p[:4] == b"KTS2"]
+        first = kts[0]
         session, seq, flags, turn = struct.unpack_from("<IIBB", first, 4)
         assert (seq, flags, turn) == (0, 1 | 4, 1)
-        assert b"".join(p[14:] for p, _ in service.packets[:3]) == audio
-        assert [len(p) - 14 for p, _ in service.packets[:3]] == [1280, 1280, 640]
+        assert b"".join(p[14:] for p in kts[:3]) == audio
+        assert [len(p) - 14 for p in kts[:3]] == [1280, 1280, 640]
+        # ... and who the conversation is with: the Home Assistant user, once (then every few seconds)
+        users = [p for p, _ in service.packets if p[:4] == b"KTU2"]
+        assert len(users) == 1
+        assert struct.unpack_from("<I", users[0], 4)[0] == session
+        assert users[0][8:].decode() == hass_admin_user.name
 
         # the service: end of turn 1 (complete), then an interruption that began 700 ms ago
         addr = service.packets[0][1]
@@ -89,6 +94,10 @@ async def test_relay(hass: HomeAssistant, hass_ws_client, hass_admin_user) -> No
         transport.sendto(b"KTE2" + struct.pack("<IBBH", session, 1, 16, 700), addr)
         ev = await ws.receive_json()
         assert ev["event"] == {"type": "interrupt", "turn": 1, "ago_ms": 700}
+        # the person went on talking on another device
+        transport.sendto(b"KTE2" + struct.pack("<IBB", session, 1, 17), addr)
+        ev = await ws.receive_json()
+        assert ev["event"] == {"type": "elsewhere"}
         # another conversation's events are not passed on
         transport.sendto(b"KTE2" + struct.pack("<IBB", session ^ 1, 1, 1), addr)
 

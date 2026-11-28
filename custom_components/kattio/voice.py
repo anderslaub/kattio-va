@@ -12,7 +12,11 @@ The websocket command `kattio/voice/stream` (a subscription; one per conversatio
                          {"type": "end_of_turn", "turn": t, "reason": 1 complete | 2 the speaker is quiet | 3 too long}
                          {"type": "interrupt", "turn": t, "ago_ms": ms}: someone talks to the assistant while it speaks;
                              their speech began ms before
+                         {"type": "elsewhere"}: the person is talking to the assistant on another device now (they
+                             started a conversation there on purpose): end this one quietly
     ending the subscription ends the conversation.
+The service is also told who the conversation is with (the Home Assistant user's name, "KTU2"), so it keeps one
+conversation per person: a box that overhears the wake word while you talk to the page stays out of it.
 Errors: "not_configured" when no turn detection service is set (the page then uses the pipeline's own end-of-speech
 detection), "unauthorized" for someone who may not use the page.
 """
@@ -53,6 +57,9 @@ MAX_AUDIO = 1280
 KEEPALIVE_S = 1.0
 EVENT_END = {1, 2, 3}
 EVENT_INTERRUPT = 16
+EVENT_ELSEWHERE = 17
+# Who the conversation is with goes out again this often (UDP)
+USER_EVERY_S = 5.0
 
 
 @dataclass
@@ -111,6 +118,9 @@ class Relay:
         self.transport: asyncio.DatagramTransport | None = None
         self.unregister: Any = None
         self.keepalive: asyncio.TimerHandle | None = None
+        user = connection.user
+        self.user_name = (user.name or "").strip() if user is not None else ""
+        self.user_sent = 0.0
 
     async def open(self, config: VoiceConfig) -> None:
         loop = self.hass.loop
@@ -132,6 +142,10 @@ class Relay:
         self.seq = (self.seq + 1) & 0xFFFFFFFF
         self.transport.sendto(header + audio)
         self.last_send = time.monotonic()
+        if self.user_name and self.last_send - self.user_sent >= USER_EVERY_S:
+            self.user_sent = self.last_send
+            name = self.user_name.encode()[:64]
+            self.transport.sendto(b"KTU2" + struct.pack("<I", self.session) + name)
 
     @callback
     def from_page(self, _hass: HomeAssistant, _connection: websocket_api.ActiveConnection, data: bytes) -> None:
@@ -170,6 +184,8 @@ class Relay:
         if event == EVENT_INTERRUPT:
             ago = struct.unpack_from("<H", data, 10)[0] if len(data) >= 12 else 0
             self._event({"type": "interrupt", "turn": turn, "ago_ms": ago})
+        elif event == EVENT_ELSEWHERE:
+            self._event({"type": "elsewhere"})
         elif event in EVENT_END:
             self._event({"type": "end_of_turn", "turn": turn, "reason": event})
 

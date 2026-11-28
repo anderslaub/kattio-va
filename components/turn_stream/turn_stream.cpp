@@ -37,6 +37,15 @@ void TurnStream::setup() {
   }
   int flags = lwip_fcntl(this->sock_, F_GETFL, 0);
   lwip_fcntl(this->sock_, F_SETFL, flags | O_NONBLOCK);
+  if (this->preroll_ms_ > 0) {
+    RAMAllocator<uint8_t> allocator;
+    this->ring_size_ = (this->preroll_ms_ * 32) & ~1u;  // 16 kHz s16 mono: 32 bytes per ms
+    this->ring_ = allocator.allocate(this->ring_size_);
+    if (this->ring_ == nullptr) {
+      ESP_LOGW(TAG, "No memory for %u ms of wake word audio", (unsigned) this->preroll_ms_);
+      this->ring_size_ = 0;
+    }
+  }
   if (this->mic_source_ != nullptr)
     this->mic_source_->add_data_callback([this](const std::vector<uint8_t> &data) { this->on_audio_(data); });
 }
@@ -123,8 +132,10 @@ void TurnStream::dump_config() {
   }
   ESP_LOGCONFIG(TAG,
                 "Turn stream:\n"
-                "  Turn detection: %s port %u (%s)",
-                server.empty() ? "(no server set: off)" : server.c_str(), (unsigned) this->dest_port_, ip);
+                "  Turn detection: %s port %u (%s)\n"
+                "  Wake word audio: %u ms",
+                server.empty() ? "(no server set: off)" : server.c_str(), (unsigned) this->dest_port_, ip,
+                (unsigned) (this->ring_size_ / 32));
 }
 
 void TurnStream::send_(uint8_t extra_flags, const uint8_t *audio, size_t len) {
@@ -134,7 +145,7 @@ void TurnStream::send_(uint8_t extra_flags, const uint8_t *audio, size_t len) {
   memcpy(pkt, "KTS2", 4);
   put_u32(pkt + 4, this->session_);
   put_u32(pkt + 8, this->seq_++);
-  pkt[12] = this->flags_ | extra_flags;
+  pkt[12] = this->flags_ | this->session_flags_ | extra_flags;
   pkt[13] = this->turn_;
   if (len > MAX_AUDIO)
     len = MAX_AUDIO;
@@ -148,18 +159,46 @@ void TurnStream::send_(uint8_t extra_flags, const uint8_t *audio, size_t len) {
   this->last_send_ = millis();
 }
 
+void TurnStream::wake_word_heard() {
+  this->wake_at_ = millis();
+  this->wake_pending_ = true;
+}
+
 void TurnStream::start_session_() {
   this->session_ = random_uint32();
   this->seq_ = 0;
   this->turn_ = 0;
   this->sent_bytes_ = 0;
-  this->streaming_ = true;
+  // a wake word just now started this conversation (not a tap, not a follow-up)
+  bool wake = this->wake_pending_ && millis() - this->wake_at_ < 5000;
+  this->wake_pending_ = false;
+  this->session_flags_ = wake ? FLAG_WAKE : 0;
   if (this->hold_mic_ && this->mic_ != nullptr && !this->holding_mic_) {
     this->holding_mic_ = true;
     this->mic_->start();  // one more listener: the others stopping no longer stops it
   }
   this->send_(FLAG_START, nullptr, 0);
-  ESP_LOGD(TAG, "Streaming conversation %08" PRIx32, (uint32_t) this->session_);
+  if (wake)
+    this->send_preroll_();
+  // the live audio from here on (before: it went to the kept audio)
+  this->streaming_ = true;
+  ESP_LOGD(TAG, "Streaming conversation %08" PRIx32 "%s", (uint32_t) this->session_, wake ? " (wake word)" : "");
+}
+
+void TurnStream::send_preroll_() {
+  LockGuard guard(this->ring_lock_);
+  size_t n = this->ring_fill_;
+  size_t at = (this->ring_pos_ + this->ring_size_ - n) % (this->ring_size_ ? this->ring_size_ : 1);
+  uint8_t chunk[MAX_AUDIO];
+  while (n > 0) {
+    size_t len = std::min(n, MAX_AUDIO);
+    for (size_t i = 0; i < len; i++)
+      chunk[i] = this->ring_[(at + i) % this->ring_size_];
+    this->send_(FLAG_PREROLL, chunk, len);
+    at = (at + len) % this->ring_size_;
+    n -= len;
+  }
+  this->ring_fill_ = 0;
 }
 
 void TurnStream::listen() {
@@ -213,8 +252,24 @@ void TurnStream::stop() {
 
 // microphone task
 void TurnStream::on_audio_(const std::vector<uint8_t> &data) {
-  if (!this->streaming_)
+  if (!this->streaming_) {
+    if (this->ring_size_ == 0)
+      return;
+    // keep the latest audio: the wake word, for the next conversation
+    LockGuard guard(this->ring_lock_);
+    size_t len = data.size() & ~(size_t) 1;
+    const uint8_t *p = data.data();
+    if (len > this->ring_size_) {
+      p += len - this->ring_size_;
+      len = this->ring_size_;
+    }
+    size_t first = std::min(len, this->ring_size_ - this->ring_pos_);
+    memcpy(this->ring_ + this->ring_pos_, p, first);
+    memcpy(this->ring_, p + first, len - first);
+    this->ring_pos_ = (this->ring_pos_ + len) % this->ring_size_;
+    this->ring_fill_ = std::min(this->ring_size_, this->ring_fill_ + len);
     return;
+  }
   for (size_t i = 0; i < data.size(); i += MAX_AUDIO) {
     size_t n = std::min(MAX_AUDIO, data.size() - i);
     this->send_(0, data.data() + i, n);
@@ -253,6 +308,14 @@ void TurnStream::loop() {
     uint8_t event = buf[9];
     if (!this->streaming_ || session != this->session_)
       continue;  // an old conversation
+    if (event == 17) {
+      // the person is in a conversation on another device: this one ends quietly
+      ESP_LOGI(TAG, "Conversation %08" PRIx32 ": the speaker is talking to another device; ending it",
+               (uint32_t) this->session_);
+      this->stop();
+      this->elsewhere_trigger_.trigger();
+      continue;
+    }
     if (event == 16) {
       // optional u16 after the event: the interrupting speech began this many ms before the service sent it
       uint32_t ago = n >= 12 ? (uint32_t) (buf[10] | (buf[11] << 8)) : 0;

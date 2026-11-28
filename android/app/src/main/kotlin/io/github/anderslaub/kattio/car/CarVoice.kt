@@ -256,7 +256,8 @@ class CarVoice(
       abandonFocus()
       main.post { onTalking(false) }
       if (reason != Talk.End.ERROR) face.setState(FaceEngine.State.IDLE)
-      if (reason != Talk.End.ERROR) showIdle()
+      if (reason == Talk.End.ELSEWHERE) show(status = "Continued on another device.", heard = heard, reply = reply)
+      else if (reason != Talk.End.ERROR) showIdle()
       save()
     }
   }

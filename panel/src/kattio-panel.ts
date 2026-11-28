@@ -805,6 +805,8 @@ class KattioPanel extends LitElement {
           settle();
           if (reason === "stopped" && stoppedMidway) {
             this._messages = [...this._messages, { id: nextId++, role: "note", text: "Stopped." }];
+          } else if (reason === "elsewhere") {
+            this._messages = [...this._messages, { id: nextId++, role: "note", text: "Continued on another device." }];
           }
           if (!failed) this._face?.setState("idle");
           this._talk = undefined;

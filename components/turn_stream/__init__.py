@@ -7,6 +7,8 @@ its VAD ends the turn the normal way. Any service that speaks the small UDP prot
 (wygate is one).
 
 Actions: turn_stream.listen (a listening turn starts; starts the conversation stream), turn_stream.listen_done,
+turn_stream.wake_word_heard (the next conversation was started by a wake word: it begins with the wake word's audio,
+and the service may decline it: on_elsewhere),
 turn_stream.speaking / turn_stream.not_speaking, turn_stream.stop (the conversation is over; also happens by
 itself after idle_timeout without listening or speaking).
 """
@@ -26,6 +28,8 @@ CODEOWNERS = []
 CONF_ON_END_OF_TURN = "on_end_of_turn"
 CONF_ON_INTERRUPT = "on_interrupt"
 CONF_IDLE_TIMEOUT = "idle_timeout"
+CONF_ON_ELSEWHERE = "on_elsewhere"
+CONF_PREROLL = "wake_word_audio"
 
 turn_stream_ns = cg.esphome_ns.namespace("turn_stream")
 TurnStream = turn_stream_ns.class_("TurnStream", cg.Component)
@@ -60,6 +64,13 @@ CONFIG_SCHEMA = cv.All(cv.Schema(
         cv.Optional(CONF_IDLE_TIMEOUT, default="5s"): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_ON_END_OF_TURN): automation.validate_automation(single=True),
         cv.Optional(CONF_ON_INTERRUPT): automation.validate_automation(single=True),
+        # The person is talking to the assistant on another device (they said the wake word to it, or started a
+        # conversation there on purpose): end this conversation quietly. The stream has stopped already.
+        cv.Optional(CONF_ON_ELSEWHERE): automation.validate_automation(single=True),
+        # How much audio from before a wake word goes with the conversation (PSRAM; 0s: none)
+        cv.Optional(CONF_PREROLL, default="2s"): cv.All(
+            cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=4))
+        ),
     }
 ).extend(cv.COMPONENT_SCHEMA))
 
@@ -81,6 +92,9 @@ automation.register_apply_action(
     "turn_stream.not_speaking", ACTION_SCHEMA, automation.ApplyCall("set_speaking(false)")
 )
 automation.register_apply_action("turn_stream.stop", ACTION_SCHEMA, automation.ApplyCall("stop()"))
+automation.register_apply_action(
+    "turn_stream.wake_word_heard", ACTION_SCHEMA, automation.ApplyCall("wake_word_heard()")
+)
 
 
 async def to_code(config):
@@ -98,6 +112,7 @@ async def to_code(config):
         cg.add(var.set_server_text(await cg.get_variable(config[CONF_SERVER_TEXT])))
     cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_idle_timeout(config[CONF_IDLE_TIMEOUT]))
+    cg.add(var.set_preroll(config[CONF_PREROLL]))
     if CONF_ON_END_OF_TURN in config:
         await automation.build_automation(
             var.get_end_trigger(), [(cg.uint8, "reason")], config[CONF_ON_END_OF_TURN]
@@ -106,3 +121,5 @@ async def to_code(config):
         await automation.build_automation(
             var.get_interrupt_trigger(), [(cg.uint32, "speech_ms_ago")], config[CONF_ON_INTERRUPT]
         )
+    if CONF_ON_ELSEWHERE in config:
+        await automation.build_automation(var.get_elsewhere_trigger(), [], config[CONF_ON_ELSEWHERE])

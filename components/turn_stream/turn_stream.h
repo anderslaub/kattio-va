@@ -22,10 +22,14 @@ namespace esphome::turn_stream {
 ///                     change of state and once a second while no audio flows).
 ///                     flags: 1 START (a new session: a conversation), 2 STOP (the conversation is over),
 ///                            4 LISTENING (the assistant waits for a request), 8 SPEAKING (the assistant talks).
+///                     16 WAKE (a wake word started the conversation: the service may decline it), 32 PREROLL
+///                     (the audio is from just before the conversation began: the wake word, so the service can
+///                     tell who said it; sent right after START, not part of any turn).
 ///                     turn: counts the listening turns of the session (1, 2, ...).
 ///   from the service  "KTE2" u32 session, u8 turn, u8 event: 1 end of turn: complete, 2 end of turn: the speaker
 ///                     is quiet, 3 end of turn: too long, 16 interrupt (someone talks to the assistant while it
-///                     speaks). An interrupt may carry a u16 after the event: how many ms before sending it the
+///                     speaks), 17 elsewhere (the person is talking to the assistant on another device: end
+///                     this conversation quietly). An interrupt may carry a u16 after the event: how many ms before sending it the
 ///                     interrupting speech began (so the satellite can pass those words on). Sent back to the
 ///                     address the audio came from; duplicates are ignored. An end of turn only counts for the
 ///                     current turn while listening, an interrupt only while speaking.
@@ -47,6 +51,13 @@ class TurnStream : public Component {
   void set_server_text(text::Text *server_text) { this->server_text_ = server_text; }
   void set_port(uint16_t port) { this->port_ = port; }
   void set_idle_timeout(uint32_t ms) { this->idle_timeout_ms_ = ms; }
+  /// Keep this much of the latest audio while no conversation runs: after wake_word_heard(), the next conversation
+  /// starts with it (PREROLL), so the service hears the wake word too. 0: none.
+  void set_preroll(uint32_t ms) { this->preroll_ms_ = ms; }
+
+  /// A wake word was heard (and this satellite answers it): the conversation that starts next is marked WAKE and
+  /// begins with the audio from before it (the wake word)
+  void wake_word_heard();
 
   /// A listening turn starts (the assistant waits for a request); starts the session if there is none
   void listen();
@@ -64,16 +75,21 @@ class TurnStream : public Component {
 
   Trigger<uint8_t> *get_end_trigger() { return &this->end_trigger_; }
   Trigger<uint32_t> *get_interrupt_trigger() { return &this->interrupt_trigger_; }
+  Trigger<> *get_elsewhere_trigger() { return &this->elsewhere_trigger_; }
 
   static constexpr uint8_t FLAG_START = 1;
   static constexpr uint8_t FLAG_STOP = 2;
   static constexpr uint8_t FLAG_LISTENING = 4;
   static constexpr uint8_t FLAG_SPEAKING = 8;
+  static constexpr uint8_t FLAG_WAKE = 16;
+  static constexpr uint8_t FLAG_PREROLL = 32;
 
  protected:
   void on_audio_(const std::vector<uint8_t> &data);
   void send_(uint8_t extra_flags, const uint8_t *audio, size_t len);
   void start_session_();
+  /// The kept audio to the service (PREROLL), oldest first
+  void send_preroll_();
   /// The server in use ("host" or "host:port"): the text entity's value, else server
   std::string wanted_server_() const;
   /// Look up the host again (new host, a failed lookup, or now and then: the address may move)
@@ -107,7 +123,19 @@ class TurnStream : public Component {
   uint32_t sent_bytes_{0};
   Trigger<uint8_t> end_trigger_;
   Trigger<uint32_t> interrupt_trigger_;
+  Trigger<> elsewhere_trigger_;
   uint32_t last_interrupt_{0};
+
+  // the latest audio while no conversation runs (written by the microphone task)
+  uint32_t preroll_ms_{0};
+  uint8_t *ring_{nullptr};
+  size_t ring_size_{0};
+  size_t ring_pos_{0};   // where the next byte goes
+  size_t ring_fill_{0};  // bytes in it
+  Mutex ring_lock_;
+  uint32_t wake_at_{0};
+  bool wake_pending_{false};
+  std::atomic<uint8_t> session_flags_{0};  // WAKE for a conversation a wake word started
 };
 
 }  // namespace esphome::turn_stream

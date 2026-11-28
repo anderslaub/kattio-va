@@ -29,8 +29,8 @@ class Talk(
 ) {
   enum class State { STARTING, LISTENING, THINKING, SPEAKING }
 
-  /** STOPPED: by the app; QUIET: nobody spoke; DISMISSED: a goodbye */
-  enum class End { STOPPED, QUIET, DISMISSED, ERROR }
+  /** STOPPED: by the app; QUIET: nobody spoke; DISMISSED: a goodbye; ELSEWHERE: went on on another device */
+  enum class End { STOPPED, QUIET, DISMISSED, ERROR, ELSEWHERE }
 
   class Options(
     val pipeline: String?,
@@ -115,6 +115,8 @@ class Talk(
         if (ev.optInt("turn") == (turn and 0xff) && r != null && r.open && flags and FLAG_LISTENING != 0) endRequest()
       }
       "interrupt" -> if (run?.playing == true) interrupt(ev.optInt("ago_ms") + REPLAY_EXTRA_MS)
+      // the person went on talking to Kattio on another device (started there on purpose)
+      "elsewhere" -> finish(End.ELSEWHERE)
     }
   }
 

@@ -59,8 +59,8 @@ or through Android Studio):
 
 ```sh
 cd android
-./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
-adb install -r app/build/outputs/apk/release/app-release.apk
+./gradlew assembleRelease     # app/build/outputs/kattio/kattio-<version>.apk (and apk/release/app-release.apk)
+adb install -r app/build/outputs/kattio/kattio-*.apk
 ```
 
 The release build is signed with the debug key unless you add your own signing setup in `app/build.gradle.kts`.

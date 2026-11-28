@@ -2,6 +2,8 @@ plugins {
   alias(libs.plugins.android.application)
 }
 
+val appVersion = "0.2"
+
 android {
   namespace = "io.github.anderslaub.kattio"
   compileSdk = 36
@@ -11,8 +13,8 @@ android {
     // Android 8: the car app library's minimum, and what the assistant role needs
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "0.1"
+    versionCode = 2
+    versionName = appVersion
     externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
     ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
   }
@@ -40,6 +42,15 @@ android {
 kotlin {
   jvmToolchain(17)
 }
+
+// the release build also as app/build/outputs/kattio/kattio-<version>.apk
+val namedApk = tasks.register<Copy>("namedReleaseApk") {
+  from(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
+  into(layout.buildDirectory.dir("outputs/kattio"))
+  val name = "kattio-$appVersion.apk"
+  rename { name }
+}
+tasks.matching { it.name == "assembleRelease" }.configureEach { finalizedBy(namedApk) }
 
 dependencies {
   implementation(libs.androidx.core.ktx)

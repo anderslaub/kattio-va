@@ -12,8 +12,11 @@
 import { errorText, replyReader, runMessage, type Hass, type PipelineEvent, type ReplyHandlers } from "./assist";
 
 export type TalkState = "starting" | "listening" | "thinking" | "speaking";
-/** stopped: by the page (a tap); quiet: nobody spoke; dismissed: a goodbye; hidden: the page went out of sight */
-export type TalkEnd = "stopped" | "quiet" | "dismissed" | "error" | "hidden";
+/**
+ * stopped: by the page (a tap); quiet: nobody spoke; dismissed: a goodbye; hidden: the page went out of sight;
+ * elsewhere: the person went on talking to Kattio on another device (the turn detection said so)
+ */
+export type TalkEnd = "stopped" | "quiet" | "dismissed" | "error" | "hidden" | "elsewhere";
 
 export interface TalkHandlers extends ReplyHandlers {
   onState(state: TalkState): void;
@@ -269,6 +272,8 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
       if (ev.turn === (turn & 0xff) && run?.open && flags & FLAG_LISTENING) endRequest();
     } else if (ev.type === "interrupt") {
       if (run?.playing) interrupt((ev.ago_ms ?? 0) + REPLAY_EXTRA_MS);
+    } else if (ev.type === "elsewhere") {
+      finish("elsewhere");
     }
   };
 

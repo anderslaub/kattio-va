@@ -391,6 +391,8 @@ va_arbiter:
         // A wake word starts a new conversation: the Pi Agent's noise filter checks the first text of each
         // conversation (follow-ups and chat mode keep the conversation id)
         id(va).reset_conversation_id();
+    # the turn detection hears the wake word too: who said it (see on_elsewhere)
+    - turn_stream.wake_word_heard:
     - voice_assistant.start:
         wake_word: !lambda return wake_word;
   on_lost:
@@ -429,6 +431,11 @@ turn_stream:
         id(replay_ms) = speech_ms_ago + 400;  // a little before, so the first word is whole
         id(replay_since) = millis();
     - script.execute: interrupted
+  # One conversation per person: whoever said the wake word is talking to Kattio on another device already (the
+  # phone, the other box), and this box only overheard them; or they started one elsewhere on purpose. The cat
+  # pricks its ears and stays out of it.
+  on_elsewhere:
+    - script.execute: conversation_elsewhere
 
 voice_assistant:
   id: va
@@ -818,6 +825,26 @@ script:
             not:
               voice_assistant.is_running:
           timeout: 3s
+      - script.execute: start_wake_word
+
+  # The turn detection says the person is talking to Kattio on another device: end this conversation quietly
+  - id: conversation_elsewhere
+    then:
+      - lambda: |-
+          ESP_LOGI("kattio", "The speaker is talking to Kattio on another device: not answering here");
+          id(listen_quietly) = false;
+          id(multi_turn) = false;
+          id(chat_mode) = false;
+          id(face).set_mood(kattio::MOOD_IDLE);
+          id(face).notice();
+      - voice_assistant.stop:
+      - script.execute: stop_speaking
+      - wait_until:
+          condition:
+            not:
+              voice_assistant.is_running:
+          timeout: 3s
+      - script.execute: turn_over
       - script.execute: start_wake_word
 
   # Screen tap: stop alarms, interrupt the cat while it talks, or pet it
