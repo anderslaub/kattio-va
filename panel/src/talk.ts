@@ -539,8 +539,10 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
   const start = async () => {
     handlers.onState("starting");
     try {
+      // Echo cancellation: the turn detection hears the user over the answer (interruptions). No noise
+      // suppression: it smears the consonants the speech recognition needs, which copes with noise better itself.
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true, channelCount: 1 },
       });
     } catch (err: any) {
       const denied = err?.name === "NotAllowedError" || err?.name === "SecurityError";

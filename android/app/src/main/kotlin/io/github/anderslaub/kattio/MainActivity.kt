@@ -25,6 +25,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import io.github.anderslaub.kattio.voice.SpeakerRoute
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
   @Volatile private var talkRequested = false
   private var pendingMicGrant: PermissionRequest? = null
   private var container: FrameLayout? = null
+  private lateinit var speaker: SpeakerRoute
 
   private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
     if (ha.loggedIn) openPanel() else finish()
@@ -50,12 +52,18 @@ class MainActivity : ComponentActivity() {
   private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
     val request = pendingMicGrant ?: return@registerForActivityResult
     pendingMicGrant = null
-    if (granted) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) else request.deny()
+    if (granted) {
+      request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+      speaker.micOpened()
+    } else {
+      request.deny()
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     ha = HomeAssistant.get(this)
+    speaker = SpeakerRoute(this)
     talkRequested = isAssist(intent)
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
@@ -135,6 +143,7 @@ class MainActivity : ComponentActivity() {
     }
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
       request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+      speaker.micOpened()
     } else {
       pendingMicGrant?.deny()
       pendingMicGrant = request
@@ -145,10 +154,13 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     web?.onResume()
+    // spoken conversations on the page play on the loudspeaker, not the earpiece
+    speaker.start()
     if (talkRequested) web?.post { js("window.dispatchEvent(new Event('kattio-app-talk'))") }
   }
 
   override fun onPause() {
+    speaker.stop()
     web?.onPause()
     super.onPause()
   }

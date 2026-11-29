@@ -2,7 +2,7 @@ plugins {
   alias(libs.plugins.android.application)
 }
 
-val appVersion = "0.2"
+val appVersion = "0.3"
 
 android {
   namespace = "io.github.anderslaub.kattio"
@@ -13,7 +13,7 @@ android {
     // Android 8: the car app library's minimum, and what the assistant role needs
     minSdk = 26
     targetSdk = 36
-    versionCode = 2
+    versionCode = 3
     versionName = appVersion
     externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
     ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
