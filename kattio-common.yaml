@@ -676,7 +676,7 @@ script:
               - not:
                   media_player.is_announcing:
               - not:
-                  speaker.is_playing: box_speaker
+                  speaker.is_playing: voice_out
           timeout: 3min
       # Give the voice assistant a moment to continue the conversation (multi-turn)
       - delay: 400ms
@@ -1142,6 +1142,7 @@ button:
 
 switch:
   - platform: gpio
+    id: speaker_enable
     name: Speaker Enable
     pin:
       number: GPIO46

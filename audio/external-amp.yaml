@@ -1,0 +1,68 @@
+# External speaker (optional, on top of audio/half-duplex.yaml; not made for full-duplex.yaml): an I2S DAC + amplifier
+# board on the dock's J5 header, e.g. the WeAct I2S Speaker Module (PCM5100A + 2x NS4150B), with its own 5 V.
+# Kattio's voice goes there instead of the BOX-3's tiny speaker, which is switched off.
+#
+# Wiring (J5 seen from the outside, PIN 1 = G13 bottom-left; 3V3 on the right, leave it empty):
+#
+#    top:     G10 │ G14 │ G11 │ G43 │ GND │ 3V3
+#    bottom:  G13 │ G9  │ G12 │ G44 │ GND │ 3V3
+#
+#   Module BCK -> G9, WS -> G14, DIN -> G11, SD -> G12, GND -> J5 GND (signal ground)
+#   Module MC: not connected (the DAC makes its own clock). Solder jumper S1 (de-emphasis): open.
+#   Module VCC/GND: 5 V tapped at the dock's USB-C input (not the header: it has 3V3 only), with 470-1000 uF
+#   across VCC/GND at the module. One speaker on L+/L- (a second one may go on R+/R-: both get the same sound).
+#   L+/L- and R+/R- are bridged amplifier outputs: never connect them to GND or to each other.
+
+i2s_audio:
+  # the second I2S peripheral; the dock's audio chips keep the first one
+  - id: i2s_ext_bus
+    i2s_bclk_pin: GPIO9
+    i2s_lrclk_pin: GPIO14
+
+speaker:
+  - platform: i2s_audio
+    id: ext_speaker
+    i2s_audio_id: i2s_ext_bus
+    i2s_dout_pin: GPIO11
+    dac_type: external  # no control interface: volume is done in software
+    sample_rate: 48000
+    bits_per_sample: 16bit
+    channel: mono  # the same sound on L and R
+    buffer_duration: 150ms
+  # the voice chain plays here instead of the internal speaker; a bigger speaker in a box takes more bass
+  - id: !extend voice_out
+    output_speaker: ext_speaker
+    highpass: 100Hz
+
+media_player:
+  # software volume: 1.0 = 0 dB (the limiter in voice_out keeps it from clipping), 0.55 = -22 dB
+  - id: !extend speaker_media_player
+    volume_min: 0.55
+    volume_max: 1.0
+
+switch:
+  # the BOX-3's own amplifier (GPIO46): off for good
+  - id: !extend speaker_enable
+    restore_mode: ALWAYS_OFF
+  # the module's SD: low mutes the DAC and switches both amplifiers off (no hiss between replies)
+  - platform: gpio
+    id: ext_amp_on
+    pin: GPIO12
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+interval:
+  # the amplifier is on while the cat is in a conversation or plays something, and 3 s after; switched on
+  # already while it listens and thinks, so the first syllable of an answer is never cut off
+  - interval: 20ms
+    then:
+      - lambda: |-
+          static uint32_t last = 0;
+          const bool busy = id(va).is_running() || !id(ext_speaker).is_stopped() ||
+                            id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ||
+                            id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+          if (busy) last = millis();
+          const bool want = busy || (last != 0 && millis() - last < 3000);
+          if (want != id(ext_amp_on).state) {
+            if (want) id(ext_amp_on).turn_on(); else id(ext_amp_on).turn_off();
+          }

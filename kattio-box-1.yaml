@@ -6,3 +6,5 @@ substitutions:
 packages:
   kattio: !include kattio-common.yaml
   audio: !include audio/half-duplex.yaml
+  # the speaker box under it (WeAct I2S module on J5): wiring in the file
+  speaker: !include audio/external-amp.yaml
