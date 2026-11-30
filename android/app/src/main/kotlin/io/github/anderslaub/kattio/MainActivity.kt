@@ -41,6 +41,8 @@ class MainActivity : ComponentActivity() {
   private var web: WebView? = null
   /** A spoken conversation was asked for (the assistant gesture) and the page hasn't taken it yet */
   @Volatile private var talkRequested = false
+  /** A conversation to open (a Kattio notification's link) once the page can be loaded */
+  private var openConversation: String? = null
   private var pendingMicGrant: PermissionRequest? = null
   private var container: FrameLayout? = null
   private lateinit var speaker: SpeakerRoute
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity() {
     ha = HomeAssistant.get(this)
     speaker = SpeakerRoute(this)
     talkRequested = isAssist(intent)
+    openConversation = Links.conversationId(intent?.dataString)
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         val w = web
@@ -78,6 +81,12 @@ class MainActivity : ComponentActivity() {
     super.onNewIntent(intent)
     // the page is told once it shows again (onResume): a hidden page can't open the microphone
     if (isAssist(intent)) talkRequested = true
+    // a notification's link while the app runs: the page opens that conversation (a fresh load reads the link)
+    Links.conversationId(intent.dataString)?.let { id ->
+      val base = ha.url
+      val w = web
+      if (base != null && w != null) w.loadUrl("$base/${Links.pagePath(PANEL_PATH, id)}") else openConversation = id
+    }
   }
 
   private fun isAssist(intent: Intent?): Boolean = intent?.action in ASSIST_ACTIONS
@@ -130,7 +139,9 @@ class MainActivity : ComponentActivity() {
       v.updatePadding(top = bars.top, bottom = bars.bottom, left = bars.left, right = bars.right)
       WindowInsetsCompat.CONSUMED
     }
-    w.loadUrl("$base/$PANEL_PATH")
+    val open = openConversation
+    openConversation = null
+    w.loadUrl(if (open != null) "$base/${Links.pagePath(PANEL_PATH, open)}" else "$base/$PANEL_PATH")
   }
 
   /** The page asks for the microphone: only Home Assistant's own pages get it */

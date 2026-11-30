@@ -9,13 +9,15 @@
           "icon": "Icon",
           "pipeline": "Assist pipeline",
           "users": "Who may use it",
-          "turn_server": "Turn detection server"
+          "turn_server": "Turn detection server",
+          "owner": "Owner"
         },
         "data_description": {
           "title": "Shown in the sidebar and at the top of the page",
           "pipeline": "The assistant the page talks to: its conversation agent, speech-to-text and text-to-speech. Empty: the preferred pipeline.",
           "users": "Empty: everyone with a Home Assistant login",
-          "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection."
+          "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection.",
+          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then."
         }
       }
     },
@@ -32,13 +34,47 @@
           "icon": "Icon",
           "pipeline": "Assist pipeline",
           "users": "Who may use it",
-          "turn_server": "Turn detection server"
+          "turn_server": "Turn detection server",
+          "owner": "Owner"
         },
         "data_description": {
           "title": "Shown in the sidebar and at the top of the page",
           "pipeline": "The assistant the page talks to: its conversation agent, speech-to-text and text-to-speech. Empty: the preferred pipeline.",
           "users": "Empty: everyone with a Home Assistant login",
-          "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection."
+          "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection.",
+          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then."
+        }
+      }
+    }
+  },
+  "services": {
+    "run_prompt": {
+      "name": "Run prompt",
+      "description": "Wake Kattio with a prompt, in a new conversation. Kattio's answer reaches the person it is for, where they are (the page, the box, or a notification); Kattio can stay quiet when there is nothing to say.",
+      "fields": {
+        "prompt": {
+          "name": "Prompt",
+          "description": "What Kattio should do. Give this or a prompt file."
+        },
+        "file": {
+          "name": "Prompt file",
+          "description": "A file in Kattio's working folder or its prompts/ folder (e.g. HEARTBEAT.md, or dreaming for prompts/dreaming.md). Kattio can keep it up to date itself."
+        },
+        "started_by": {
+          "name": "Started by",
+          "description": "The person it runs for: Kattio's answer goes to them. Empty: Kattio started it itself, and the answer goes to the owner."
+        },
+        "only_if_idle": {
+          "name": "Only if idle",
+          "description": "Skip it while a conversation with Kattio is going on (a request in the last minute)."
+        },
+        "title": {
+          "name": "Title",
+          "description": "A short name for the conversation and the notification (e.g. Heartbeat)."
+        },
+        "data": {
+          "name": "Data",
+          "description": "Values for the prompt: each fills its {name} placeholder; values without one are listed under the prompt (e.g. who came home, or which sensor triggered)."
         }
       }
     }

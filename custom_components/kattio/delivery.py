@@ -1,0 +1,216 @@
+"""What Kattio says by itself (the Pi Agent integration's pi_agent_notice event: a finished task, a wake-up, a
+hamster, a prompt run by an automation, a message passed on) goes to the right person, where they are:
+
+1. the conversation is open in one of their Kattio pages, visible and used within the last minute: shown there;
+2. it is a voice box's conversation that had a request within the last minute: said on the box;
+3. otherwise a notification on their phones (Companion app) and browsers (Web Push), which opens the
+   conversation; the message is added to the conversation in their history first. Wake-ups with a box are also
+   said on it.
+
+The receiver: the person a message is for; for a prompt run by an automation (kattio.run_prompt), the person it
+was run for, or the owner when Kattio started it itself; else the user whose page conversation it is; else the
+voice the conversation was with; else the owner (Kattio's options).
+
+What is shown (pages, history, notifications) is the written answer (`display`: Markdown, links) when the bridge
+sends one; a box says the spoken `text`.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from urllib.parse import quote
+
+from homeassistant.components import persistent_notification
+from homeassistant.core import Event, HomeAssistant
+
+from . import live as live_mod, webpush
+from .const import CONF_OWNER, CONF_TITLE, PANEL_URL_PATH
+from .history import DATA_HISTORY, History
+from .people import Person, find_person, get_person, person_for_user, phones
+
+_LOGGER = logging.getLogger(__name__)
+
+EVENT_NOTICE = "pi_agent_notice"
+# a box conversation that had a request this recently has someone there
+ACTIVE_S = live_mod.ACTIVE_S
+MAX_TEXT = 1000
+# what may be said on a box when nobody is known to be there (they are about the house, or set there)
+ALSO_ON_BOX = ("wakeup",)
+# prompts run by kattio.run_prompt: conversation id -> the person (person.*) it was run for
+DATA_RUNS = "kattio_runs"
+# Android: tapping opens the Kattio app in the conversation (it handles kattio://conversation/<id>)
+APP_LINK = "kattio://conversation/{id}"
+
+
+def page_url(conversation_id: str) -> str:
+    return f"/{PANEL_URL_PATH}?conversation={quote(conversation_id, safe='')}"
+
+
+def app_link(conversation_id: str) -> str:
+    return APP_LINK.format(id=quote(conversation_id, safe=""))
+
+
+async def async_handle(hass: HomeAssistant, options: dict[str, Any], event: Event) -> list[str]:
+    try:
+        return await async_deliver(hass, options, dict(event.data))
+    except Exception:  # noqa: BLE001 - one notice must never break the next
+        _LOGGER.exception("Could not deliver a notice")
+        return []
+
+
+async def async_deliver(hass: HomeAssistant, options: dict[str, Any], data: dict[str, Any]) -> list[str]:
+    """Deliver one notice; where it went ("page", "box", "phone:<service>", "browsers", "history", "persistent")"""
+    spoken = str(data.get("text") or "").strip()[:MAX_TEXT]
+    text = str(data.get("display") or spoken).strip()[:MAX_TEXT]
+    if not text:
+        return []
+    kind = str(data.get("kind") or "notice")
+    history: History | None = hass.data.get(DATA_HISTORY)
+    live = live_mod.get(hass)
+    conv = data.get("conversation_id")
+    open_id = data.get("open_conversation_id") or conv
+    ids = {i for i in (conv, open_id) if i}
+    owner = get_person(hass, options.get(CONF_OWNER))
+
+    # who it is for
+    user_id: str | None = None
+    person: Person | None = None
+    if kind == "message":
+        person = find_person(hass, data.get("to"))
+        if person is None:
+            text = f"I couldn't find {data.get('to') or 'who that is for'} to pass this on: {text}"
+            person = owner
+            open_id = None  # the owner gets a notification without the receiver's conversation
+            ids = set()
+    elif kind == "prompt":
+        runs: dict[str, str] = hass.data.get(DATA_RUNS, {})
+        run_for = next((runs[i] for i in ids if i in runs), None)
+        if data.get("started_by") != "self":
+            person = get_person(hass, run_for) if run_for else find_person(hass, data.get("person"))
+    else:
+        for cid in ids:
+            if history and (c := history.conversations.get(cid)):
+                user_id = c["user_id"]
+                break
+        person = person_for_user(hass, user_id) if user_id else find_person(hass, data.get("person"))
+    person = person or owner
+    user_id = user_id or (person.user_id if person else None)
+
+    # 1. an open page with someone there
+    if user_id and live and (pages := live.present(user_id, ids)):
+        live.send(pages, {"type": "message", "kind": kind, "conversation_id": pages[0].conversation_id, "text": text})
+        return ["page"]
+
+    went: list[str] = []
+    satellite = data.get("satellite_id")
+    quiet = data.get("quiet_s")
+    # 2. a box conversation with someone there
+    if satellite and kind != "message" and isinstance(quiet, (int, float)) and quiet < ACTIVE_S:
+        if await _async_say(hass, satellite, spoken or text, kind):
+            return ["box"]
+    if satellite and kind in ALSO_ON_BOX and await _async_say(hass, satellite, spoken or text, kind):
+        went.append("box")
+
+    # 3. a notification, opening the conversation
+    title = str(options.get(CONF_TITLE) or "Kattio")
+    if kind == "message" and data.get("from"):
+        title = f"{title}: from {data['from']}"
+    elif data.get("title"):
+        title = f"{title}: {data['title']}"
+    if user_id and open_id and history and _add_to_history(history, user_id, open_id, kind, text, data):
+        went.append("history")
+    link = open_id if user_id and open_id else None
+    if person:
+        for phone in phones(hass, person):
+            payload = _phone_payload(phone.ios, title, text, link, bool(live and user_id and live.uses_app(user_id)))
+            try:
+                await hass.services.async_call("notify", phone.service, payload, blocking=True)
+                went.append(f"phone:{phone.service}")
+            except Exception:  # noqa: BLE001 - the other targets still get it
+                _LOGGER.warning("Could not notify %s", phone.service, exc_info=True)
+    if user_id and (push := webpush.get(hass)):
+        reached = await push.send(
+            user_id, {"title": title, "body": text, "url": page_url(link) if link else f"/{PANEL_URL_PATH}", "tag": f"kattio-{link or kind}"}
+        )
+        if reached:
+            went.append("browsers")
+    if user_id and live:
+        # open pages of this user (another conversation, or hidden) show it as a banner
+        live.broadcast(user_id, {"type": "notice", "kind": kind, "conversation_id": link, "text": text, "title": title})
+    if not any(w.startswith("phone:") or w == "browsers" for w in went):
+        persistent_notification.async_create(hass, text, title=title)
+        went.append("persistent")
+    _LOGGER.debug("Notice (%s) for %s: %s -> %s", kind, person.name if person else user_id, text, went)
+    return went
+
+
+def _phone_payload(ios: bool, title: str, text: str, conversation_id: str | None, app: bool) -> dict[str, Any]:
+    url = page_url(conversation_id) if conversation_id else f"/{PANEL_URL_PATH}"
+    if ios:
+        return {"title": title, "message": text, "data": {"url": url, "push": {"thread-id": "kattio"}}}
+    click = f"deep-link://{app_link(conversation_id)}" if app and conversation_id else url
+    return {
+        "title": title,
+        "message": text,
+        "data": {
+            "clickAction": click,
+            "tag": f"kattio-{conversation_id or 'notice'}",
+            "group": "kattio",
+            "channel": "Kattio",
+            "importance": "high",
+        },
+    }
+
+
+def _add_to_history(
+    history: History, user_id: str, conversation_id: str, kind: str, text: str, data: dict[str, Any]
+) -> bool:
+    """The message goes into the receiver's conversation (a new one if needed), to be there when it is opened"""
+    old = history.conversations.get(conversation_id)
+    if old is not None and old["user_id"] != user_id:
+        return False
+    messages = list(old["messages"]) if old else []
+    title = None
+    if kind == "message":
+        note = f"Passed on from {data['from']}" if data.get("from") else "Passed on"
+        messages.append({"role": "note", "text": note})
+        title = f"Message from {data['from']}" if data.get("from") else "A message"
+    elif kind == "prompt" and old is None:
+        name = str(data.get("title") or "A prompt")
+        if data.get("started_by") == "self":
+            messages.append({"role": "note", "text": f"{name}: Kattio started this by itself"})
+        else:
+            messages.append({"role": "note", "text": f"{name}: started by an automation"})
+            if data.get("prompt"):
+                messages.append({"role": "user", "text": str(data["prompt"])[:MAX_TEXT]})
+        title = name
+    messages.append({"role": "assistant", "text": text})
+    history.save(user_id, conversation_id, messages, title if old is None else None)
+    return True
+
+
+async def _async_say(hass: HomeAssistant, satellite: str, text: str, kind: str) -> bool:
+    """Said on the voice box; a question listens for the answer"""
+    state = hass.states.get(satellite)
+    if state is None:
+        return False
+    question = text.rstrip().endswith("?") and int(state.attributes.get("supported_features", 0)) & 2
+    try:
+        if question:
+            await hass.services.async_call(
+                "assist_satellite",
+                "start_conversation",
+                {"start_message": text, "extra_system_prompt": f"You just spoke up by yourself ({kind}) and said: {text}"},
+                target={"entity_id": satellite},
+                blocking=True,
+            )
+        else:
+            await hass.services.async_call(
+                "assist_satellite", "announce", {"message": text, "preannounce": False},
+                target={"entity_id": satellite}, blocking=True,
+            )
+    except Exception:  # noqa: BLE001 - falls back to a notification
+        _LOGGER.warning("Could not speak on %s", satellite, exc_info=True)
+        return False
+    return True

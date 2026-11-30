@@ -26,6 +26,9 @@ little between phone makers.) Then the gesture opens Kattio and it starts listen
 page: after 8 quiet seconds, on a goodbye, or on a tap. It stays on screen, and you can continue it by text or by
 the microphone button.
 
+**Notifications open the app:** Kattio's notifications come through the Companion app. Once you have used the
+Kattio page in this app, tapping one opens the Kattio app in that conversation (`kattio://conversation/<id>`).
+
 Home Assistant's sidebar has *App configuration*, which shows where the app is connected and lets you log out.
 
 The page's microphone needs HTTPS (or `localhost`), as in a browser. The car screen doesn't (it is the app's own
@@ -63,8 +66,21 @@ cd android
 adb install -r app/build/outputs/kattio/kattio-*.apk
 ```
 
-The release build is signed with the debug key unless you add your own signing setup in `app/build.gradle.kts`.
-Installed by hand, that's fine; keep using the same key, or Android refuses the update. `./gradlew testDebugUnitTest`
+**Google Play:** `./gradlew bundleRelease` makes `app/build/outputs/kattio/kattio-<version>.aab` to upload. Release
+builds are signed with your upload key when `~/.gradle/gradle.properties` (outside the repository) names it:
+
+```properties
+kattio.upload.storeFile=/home/you/.android/keystores/kattio-upload.jks
+kattio.upload.storePassword=...
+kattio.upload.keyAlias=kattio-upload
+kattio.upload.keyPassword=...
+```
+
+Make one with `keytool -genkeypair -keystore <file> -storetype PKCS12 -alias kattio-upload -keyalg RSA -keysize 4096
+-validity 10000`, and keep a backup of the file and its password: Play (with Play App Signing) needs every later
+upload signed with the same key. Without these settings, release builds are signed with the debug key, which is
+fine for installing by hand. Android refuses an update signed with another key than the installed app: switching
+between the two means uninstalling first. `./gradlew testDebugUnitTest`
 runs the unit tests.
 
 **Without a car:** debug builds have a car preview on the phone (the same code: the face, the text, Talk, the

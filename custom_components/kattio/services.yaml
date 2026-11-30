@@ -1,0 +1,29 @@
+run_prompt:
+  fields:
+    prompt:
+      example: "Look at today's calendar and the weather, and tell me what matters."
+      selector:
+        text:
+          multiline: true
+    file:
+      example: HEARTBEAT.md
+      selector:
+        text:
+    started_by:
+      example: person.anders_laub
+      selector:
+        entity:
+          filter:
+            domain: person
+    only_if_idle:
+      default: false
+      selector:
+        boolean:
+    title:
+      example: Heartbeat
+      selector:
+        text:
+    data:
+      example: '{"who": "Jonas", "room": "hallway"}'
+      selector:
+        object:

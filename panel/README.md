@@ -61,6 +61,15 @@ as WebAssembly and drawn at the phone's resolution. Tap it to pet the cat.
 the assistant gesture opens the page straight into a spoken conversation. The app also has a voice-only car screen
 (Android Auto).
 
+**When Kattio speaks up by itself** (a reminder it set, a hamster's result, a prompt an automation ran, a message someone
+asked it to pass on), it reaches the right person where they are: in the open page when the conversation is shown and was used
+in the last minute, on the voice box while someone is talking to it, and otherwise as a notification on their phone
+(the Companion app; on Android it opens the Kattio app when they use it) and in their browsers. A notification opens
+that conversation, with Kattio's message in it. Browsers get them too (Web Push, also with Home Assistant closed; the integration keeps its own key, no YAML): the
+page asks for permission at the first tap or key press, and *Notifications in this browser* in its settings turns
+them off or on again. The plan
+and its details: [docs/notifications.md](../docs/notifications.md).
+
 Coming next: a wake word for a wall tablet (Speak mode), then attachments and the camera.
 
 ## Parts
@@ -72,12 +81,18 @@ Coming next: a wake word for a wall tablet (Speak mode), then attachments and th
 | `panel/src/assist.ts` | A typed question through the Assist pipeline, and reading the reply from its events |
 | `panel/src/talk.ts` | A spoken conversation: the microphone to Home Assistant (and the turn detection), each answer played with its loudness for the face, listening again, interruptions |
 | `panel/src/history.ts` | The conversation history, through the integration's websocket commands |
+| `panel/src/live.ts` | Live messages from the integration while the page is open (and which conversation it shows, visible, last used), and browser notifications (Web Push) |
 | `panel/src/app.ts` | In the Kattio app for Android (`android/`): starts a spoken conversation when the app asks (the assistant gesture), and leaves keeping the screen on and the bars' colours to the app |
 | `panel/src/settings.ts` | The per-device settings, and keeping the screen on |
 | `panel/src/kattio-face.ts` | Kattio's face on a canvas (falls back to a plain icon where WebAssembly can't run) |
 | `panel/face/` | The WebAssembly wrapper around the firmware's face engine, and its build script |
 | `custom_components/kattio/` | The Home Assistant integration: adds the panel, holds its settings |
 | `custom_components/kattio/history.py` | Each user's conversation history, and the `kattio/history/*` websocket commands |
+| `custom_components/kattio/delivery.py` | What Kattio says by itself (Pi Agent's `pi_agent_notice` event) to the right person: the open page, the box, or notifications |
+| `custom_components/kattio/people.py` | People (Home Assistant persons), their users and their phones (Companion app) |
+| `custom_components/kattio/live.py` | Open pages (`kattio/subscribe`, `kattio/presence`), and which users use the Kattio app |
+| `custom_components/kattio/webpush.py` | Browser notifications: the key pair and each user's browsers (`kattio/push/*`) |
+| `custom_components/kattio/www/kattio-sw.js` | The service worker that shows them |
 | `custom_components/kattio/voice.py` | Relays a spoken conversation's microphone to the turn detection server (`kattio/voice/stream`) |
 | `custom_components/kattio/brand/` | The integration's icon (Kattio's listening face, light and dark); Home Assistant shows a custom integration's own `brand/` images |
 | `custom_components/kattio/www/` | The built page (committed: Home Assistant installs from git) |
@@ -99,6 +114,77 @@ The page and the integration don't depend on anything else in this repository. T
    - **Turn detection server:** optional, `host` or `host:port` (UDP, port 10330 if none is given): the turn
      detection service the boxes use. Home Assistant must be able to reach it. Empty means Home Assistant's own
      end-of-speech detection.
+   - **Owner:** the person (`person.*`) who gets what has no clear receiver: heartbeats, results nobody can be tied
+     to, messages for someone Kattio doesn't know.
+4. In the **Pi Agent** integration's options, turn off *Announce what the assistant says by itself*: Kattio delivers
+   it now (else it comes twice). People are Home Assistant persons: give each their user and their phone's device
+   tracker (Companion app), and their notifications find them.
+
+## Waking Kattio from automations: Run prompt
+
+The action **`kattio.run_prompt`** wakes Kattio with a prompt in a new conversation: a heartbeat, a summary of the
+day, a check on the hamsters, a welcome when someone comes home. Scheduling is plain Home Assistant: any trigger.
+
+- **Prompt** or **Prompt file**: the text, or a file in Kattio's working folder or its `prompts/` folder
+  (`HEARTBEAT.md`, `dreaming` for `prompts/dreaming.md`). Kattio can edit those files itself ("also check the bins
+  on Thursdays").
+- **Started by**: a person (the answer goes to them), or empty: Kattio started it itself, and the owner gets it.
+- **Only if idle**: skip it while someone is talking to Kattio.
+- **Title**: names the conversation and the notification.
+- **Data**: values passed along (who came home, which sensor, a date). Each fills its `{name}` placeholder in the
+  prompt or the prompt file; values without a placeholder are listed under the prompt.
+
+Kattio can read its past conversations (`conversation_search` by words and dates, `conversation_read`), so a
+prompt can send it over a day's conversations.
+
+Kattio may answer `[quiet]` when there is nothing worth saying: then nobody is disturbed. Otherwise the answer goes
+where the person is (page, box, phone, browser), and the conversation opens from the notification.
+
+```yaml
+# Heartbeat: three times a day, Kattio's own initiative, the owner hears of it
+triggers:
+  - trigger: time
+    at: ["08:00:00", "12:30:00", "18:00:00"]
+actions:
+  - action: kattio.run_prompt
+    data: { file: HEARTBEAT.md, title: Heartbeat, only_if_idle: true }
+```
+
+```yaml
+# Dreaming: at night, the past day's conversations summed up in memory, quiet unless something needs attention
+triggers:
+  - trigger: time
+    at: "03:00:00"
+actions:
+  - action: kattio.run_prompt
+    data:
+      title: Dreaming
+      prompt: >-
+        Read the conversations of {day} (conversation_search from {day} to {day}, then conversation_read), write
+        what is worth remembering to memory, and answer [quiet] unless something needs the owner's attention.
+      data:
+        day: "{{ (now() - timedelta(days=1)).date() }}"
+```
+
+```yaml
+# Someone came home: a welcome for whoever it was (prompts/home.md can say "{who} just came home. ...")
+triggers:
+  - trigger: state
+    entity_id: [person.anders_laub, person.jonas]
+    to: home
+actions:
+  - action: kattio.run_prompt
+    data:
+      started_by: "{{ trigger.entity_id }}"
+      title: Welcome home
+      file: home
+      data:
+        who: "{{ trigger.to_state.name }}"
+        away_since: "{{ trigger.from_state.last_changed }}"
+```
+
+A hamster check works the same way ("check your hamsters with hamster_check; squash any that have run far
+longer than their kind should, and tell the owner if one failed").
 
 ## Build
 

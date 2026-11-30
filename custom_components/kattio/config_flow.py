@@ -10,6 +10,8 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResu
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.selector import (
     AssistPipelineSelector,
+    EntitySelector,
+    EntitySelectorConfig,
     IconSelector,
     SelectOptionDict,
     SelectSelector,
@@ -18,7 +20,16 @@ from homeassistant.helpers.selector import (
     TextSelector,
 )
 
-from .const import CONF_ICON, CONF_PIPELINE, CONF_TITLE, CONF_TURN_SERVER, CONF_USERS, DEFAULT_OPTIONS, DOMAIN
+from .const import (
+    CONF_ICON,
+    CONF_OWNER,
+    CONF_PIPELINE,
+    CONF_TITLE,
+    CONF_TURN_SERVER,
+    CONF_USERS,
+    DEFAULT_OPTIONS,
+    DOMAIN,
+)
 
 
 async def _schema(hass: HomeAssistant, chosen: list[str]) -> vol.Schema:
@@ -37,6 +48,7 @@ async def _schema(hass: HomeAssistant, chosen: list[str]) -> vol.Schema:
                 SelectSelectorConfig(options=choices, multiple=True, mode=SelectSelectorMode.DROPDOWN)
             ),
             vol.Optional(CONF_TURN_SERVER): TextSelector(),
+            vol.Optional(CONF_OWNER): EntitySelector(EntitySelectorConfig(domain="person")),
         }
     )
 

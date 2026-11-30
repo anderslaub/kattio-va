@@ -9,6 +9,8 @@
  */
 import { LitElement, css, html, nothing, type PropertyValues } from "lit";
 import { APP_TALK_EVENT, kattioApp } from "./app";
+import { autoPush, LivePage, pushEnabled, pushSupported, setPush } from "./live";
+import type { LiveMessage } from "./live";
 import { askText, type Hass } from "./assist";
 import { placeholderFace, type Face, type FaceFactory } from "./face";
 import { kattioFace } from "./kattio-face";
@@ -88,6 +90,9 @@ class KattioPanel extends LitElement {
     _confirmDelete: { state: true },
     _readOnly: { state: true },
     _voicePhase: { state: true },
+    _banner: { state: true },
+    _pushOn: { state: true },
+    _pushError: { state: true },
     _wide: { type: Boolean, reflect: true, attribute: "wide" },
     _dark: { type: Boolean, reflect: true, attribute: "dark" },
   };
@@ -131,6 +136,15 @@ class KattioPanel extends LitElement {
   /** Reading someone else's conversation (an administrator): whose; the user's own is kept aside meanwhile */
   private _readOnly: { name: string } | null = null;
   private _ownAside?: { messages: Message[]; conversationId: string | null };
+  /** Live messages from Home Assistant (live.ts): Kattio speaking up by itself while the page is open */
+  private _live?: LivePage;
+  /** stops waiting for the first tap to ask for notification permission */
+  private _stopAutoPush?: () => void;
+  /** Kattio said something by itself for another conversation (or while hidden): shown until opened or closed */
+  private _banner: LiveMessage | null = null;
+  /** This browser gets Kattio's notifications (null: not known yet) */
+  private _pushOn: boolean | null = null;
+  private _pushError = "";
   private _observedLog?: Element;
   /** The conversation's box changes size (the keyboard opens, the window turns): stay at the end if following */
   private readonly _logResize = new ResizeObserver(() => {
@@ -163,6 +177,8 @@ class KattioPanel extends LitElement {
     window.addEventListener(APP_TALK_EVENT, this._appTalk);
     window.addEventListener("resize", this._fitHeight);
     window.visualViewport?.addEventListener("resize", this._fitHeight);
+    this.addEventListener("pointerdown", this._used);
+    this.addEventListener("keydown", this._used);
     requestAnimationFrame(this._fitHeight);
   }
 
@@ -176,6 +192,13 @@ class KattioPanel extends LitElement {
     window.removeEventListener(APP_TALK_EVENT, this._appTalk);
     window.removeEventListener("resize", this._fitHeight);
     window.visualViewport?.removeEventListener("resize", this._fitHeight);
+    this.removeEventListener("pointerdown", this._used);
+    this.removeEventListener("keydown", this._used);
+    void this._live?.stop();
+    this._live = undefined;
+    this._stopAutoPush?.();
+    this._stopAutoPush = undefined;
+    this._started = false;
     this._awake.set(false);
     this._face?.destroy();
     this._face = undefined;
@@ -187,6 +210,9 @@ class KattioPanel extends LitElement {
       void this._start().finally(() => {
         this._opened = true;
         this._appTalk();
+        this._live = new LivePage(() => this.hass, this._onLive);
+        void this._live.start(this._readOnly ? null : this._conversationId, !!kattioApp());
+        if (!kattioApp()) this._stopAutoPush = autoPush(() => this.hass);
       });
     }
     if (changed.has("hass") || changed.has("_settings")) {
@@ -206,6 +232,7 @@ class KattioPanel extends LitElement {
       if (log) this._logResize.observe(log);
       this._observedLog = log ?? undefined;
     }
+    if (!this._readOnly) this._live?.showing(this._conversationId);
     if (changed.has("_messages")) {
       if (this._follow && !this._touching) this._scrollToEnd(this._smooth);
       else if (this._messages.length) this._behind = true;
@@ -263,6 +290,7 @@ class KattioPanel extends LitElement {
                 </button>`
               : nothing}
           </div>
+          ${this._banner ? this._bannerBar() : nothing}
           ${this._readOnly ? this._readOnlyBar() : this._composer()}
         </div>
       </div>
@@ -289,7 +317,7 @@ class KattioPanel extends LitElement {
             >
               <ha-icon icon="mdi:message-plus-outline"></ha-icon>
             </button>
-            <button class="icon" title="Settings" aria-label="Settings" @click=${() => (this._settingsOpen = true)}>
+            <button class="icon" title="Settings" aria-label="Settings" @click=${this._openSettings}>
               <ha-icon icon="mdi:cog-outline"></ha-icon>
             </button>`
         : nothing}
@@ -452,8 +480,40 @@ class KattioPanel extends LitElement {
             @change=${(e: Event) => this._set("keepAwake", (e.target as HTMLInputElement).checked)}
           />
         </label>
+        ${kattioApp()
+          ? nothing
+          : html`<label class="setting toggle">
+              <div>
+                <div class="label">Notifications in this browser</div>
+                <div class="note">
+                  ${!pushSupported()
+                    ? "This browser can't show notifications from Kattio."
+                    : this._pushError ||
+                      "When Kattio has something for you and you aren't talking to it here: a finished task, a reminder, a message. Also with Home Assistant closed."}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                .checked=${!!this._pushOn}
+                ?disabled=${!pushSupported() || this._pushOn === null}
+                @change=${(e: Event) => this._togglePush((e.target as HTMLInputElement).checked)}
+              />
+            </label>`}
         <div class="sheet-foot">Kept on this device only, in this browser.</div>
       </div>`;
+  }
+
+  private async _togglePush(on: boolean): Promise<void> {
+    this._pushError = "";
+    this._pushOn = null;
+    try {
+      await setPush(this.hass, on);
+      this._pushOn = on;
+    } catch (err: any) {
+      this._pushError = err?.message || "Notifications could not be turned on.";
+      this._pushOn = await pushEnabled(this.hass).catch(() => false);
+    }
   }
 
   private _switch(key: "history" | "resume" | "resumeAnyDevice", disabled = false) {
@@ -464,6 +524,45 @@ class KattioPanel extends LitElement {
       ?disabled=${disabled}
       @change=${(e: Event) => this._set(key, (e.target as HTMLInputElement).checked)}
     />`;
+  }
+
+  /** Kattio said something by itself for another conversation: open it, or close the banner */
+  private _bannerBar() {
+    const b = this._banner!;
+    return html`<div class="readonly banner">
+      <ha-icon icon="mdi:cat"></ha-icon>
+      <div class="readonly-text">${b.text}</div>
+      ${b.conversation_id
+        ? html`<button class="pill" @click=${() => this._openById(b.conversation_id!)}>Open</button>`
+        : nothing}
+      <button class="icon" title="Close" aria-label="Close" @click=${() => (this._banner = null)}>
+        <ha-icon icon="mdi:close"></ha-icon>
+      </button>
+    </div>`;
+  }
+
+  /** A live message from Home Assistant: in the open conversation, or a banner for another one */
+  private readonly _onLive = (m: LiveMessage) => {
+    if (m.type === "message" && m.conversation_id && m.conversation_id === this._conversationId && !this._readOnly) {
+      this._smooth = true;
+      this._messages = [...this._messages, { id: nextId++, role: "assistant", text: m.text }];
+      this._save();
+      return;
+    }
+    if (m.conversation_id === this._conversationId && !this._readOnly) {
+      // already here, and kept in the history by Home Assistant: just show it
+      this._messages = [...this._messages, { id: nextId++, role: "assistant", text: m.text }];
+      this._save(false);
+      return;
+    }
+    this._banner = m;
+  };
+
+  private readonly _used = () => this._live?.used();
+
+  private async _openById(id: string): Promise<void> {
+    this._banner = null;
+    await this._openConversation({ id } as ConversationSummary);
   }
 
   /** Someone else's conversation, read only (an administrator); back to one's own */
@@ -638,6 +737,16 @@ class KattioPanel extends LitElement {
     if (e.key !== "Escape") return;
     if (this._settingsOpen) this._settingsOpen = false;
     else if (this._historyOpen) this._historyOpen = false;
+  };
+
+  private readonly _openSettings = () => {
+    this._settingsOpen = true;
+    if (!kattioApp() && pushSupported()) {
+      this._pushOn = null;
+      pushEnabled(this.hass)
+        .then((on) => (this._pushOn = on))
+        .catch(() => (this._pushOn = false));
+    }
   };
 
   private _onKey(e: KeyboardEvent): void {
@@ -930,6 +1039,29 @@ class KattioPanel extends LitElement {
    */
   private async _start(): Promise<void> {
     const userId = this.hass.user!.id;
+    // opened from a notification: that conversation (one's own; someone else's id is ignored)
+    const params = new URLSearchParams(window.location.search);
+    const wanted = params.get("conversation");
+    if (wanted) {
+      params.delete("conversation");
+      const rest = params.toString();
+      window.history.replaceState(window.history.state, "", window.location.pathname + (rest ? `?${rest}` : ""));
+      try {
+        const stored = await getConversation(this.hass, wanted);
+        if (stored?.mine) {
+          this._show({ conversationId: stored.id, messages: stored.messages });
+          this._save(false);
+          return;
+        }
+        if (!stored) {
+          // not in the history (it is off, or it was never kept): continue it anyway, Kattio remembers it
+          this._show({ conversationId: wanted, messages: [{ role: "note", text: "Continuing a conversation." }] });
+          return;
+        }
+      } catch (err) {
+        console.warn("Kattio: the conversation from the link could not be opened", err);
+      }
+    }
     try {
       const tab = JSON.parse(sessionStorage.getItem(STORE_KEY) || "null");
       if (tab && tab.userId === userId && Array.isArray(tab.messages)) {
@@ -1619,6 +1751,16 @@ class KattioPanel extends LitElement {
       color: var(--k-muted);
       font-size: 14px;
       --mdc-icon-size: 20px;
+    }
+    .readonly.banner {
+      padding-bottom: 4px;
+      color: inherit;
+    }
+    .readonly.banner .readonly-text {
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
     }
     .readonly-text {
       flex: 1;

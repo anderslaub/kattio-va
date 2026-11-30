@@ -37,6 +37,14 @@
         <action android:name="android.intent.action.VOICE_COMMAND" />
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
+      <!-- a Kattio notification (Home Assistant's Companion app, clickAction deep-link://kattio://conversation/<id>):
+           opens that conversation -->
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="kattio" android:host="conversation" />
+      </intent-filter>
     </activity>
 
     <activity

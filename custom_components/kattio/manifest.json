@@ -18,7 +18,10 @@
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/anderslaub/kattio-va/issues",
-  "requirements": [],
+  "requirements": [
+    "pywebpush==2.3.0",
+    "py_vapid==1.9.4"
+  ],
   "single_config_entry": true,
-  "version": "0.1.2"
+  "version": "0.2.0"
 }

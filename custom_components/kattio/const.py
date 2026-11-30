@@ -9,6 +9,7 @@ CONF_ICON: Final = "icon"
 CONF_PIPELINE: Final = "pipeline"
 CONF_USERS: Final = "users"
 CONF_TURN_SERVER: Final = "turn_server"
+CONF_OWNER: Final = "owner"
 
 DEFAULT_OPTIONS: Final = {
     CONF_TITLE: "Kattio",
@@ -19,6 +20,8 @@ DEFAULT_OPTIONS: Final = {
     CONF_USERS: [],
     # a turn detection service ("host" or "host:port", UDP); empty: Home Assistant's own end-of-speech detection
     CONF_TURN_SERVER: "",
+    # the person (person.*) who gets what has no clear receiver: heartbeats, wake-ups nobody can be tied to
+    CONF_OWNER: "",
 }
 
 # The turn detection service's port when none is given
