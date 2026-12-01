@@ -69,6 +69,10 @@ esp_audio_stack:
   output_sample_rate: 16000
   slot_bit_width: 16
   bits_per_sample: 16
+  # the module's DAC gets a stereo frame with the mono voice on both channels (the speaker is on L, a second one
+  # may go on R), as the half-duplex setup's "channel: mono" did
+  num_channels: 2
+  speaker_channels: 1
   correct_dc_offset: true
   # the ES7210 in standard I2S, as ESPHome's own driver sets it up (audio_adc below): the voice microphone on the
   # right slot, as in the half-duplex setup
