@@ -5,8 +5,6 @@ substitutions:
 
 packages:
   kattio: !include kattio-common.yaml
-  audio: !include audio/half-duplex.yaml
-  # the speaker box under it (WeAct I2S module on J5): wiring in the file
-  speaker: !include audio/external-amp.yaml
-  # Full duplex with the same speaker (no sound from the module yet, 2026-12-01):
-  # audio: !include audio/full-duplex-external.yaml  (and drop the two lines above)
+  # full duplex, the voice on the speaker box under it (WeAct I2S module on J5): wiring in the file.
+  # Half duplex with the same speaker: audio/half-duplex.yaml + audio/external-amp.yaml
+  audio: !include audio/full-duplex-external.yaml

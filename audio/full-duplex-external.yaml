@@ -81,6 +81,11 @@ esp_audio_stack:
   processor_id: aec
   aec_reference: ring_buffer
   aec_reference_buffer_ms: 80
+  aec_ref_ring_in_psram: true
+  # Internal RAM is tight with two I2S buses (the default 6 x 768 frames per bus left ~11 KB free, so wake word and
+  # HTTP replies failed to start). 384 divides the audio task's 1536-frame TX block; 6 x 384 = 48 ms per bus.
+  dma_desc_num: 6
+  dma_frame_num: 384
   # No codec block: the stack's codec backend needs an output codec too, and the DAC module has none (it fails with
   # "Cannot query effective TX codec layout"). The ES7210 is set up over I2C by ESPHome's driver instead.
   buffers_in_psram: true
