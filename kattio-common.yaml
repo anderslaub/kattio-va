@@ -3,7 +3,7 @@
 #
 #  * The face is drawn procedurally (anti-aliased vector shapes, no bitmaps) by the local
 #    `kattio_face` component and reacts to the voice assistant state.
-#  * On-device wake word "Hey Kattio" (microWakeWord) + "Stop" during multi-turn conversations.
+#  * On-device wake word "Hey Kattio" (microWakeWord) + "Stop" while the cat talks (quiet, keeps listening).
 #  * Voice enhancer between the media player and the speaker: EQ for the tiny speaker,
 #    loudness boost with limiter, and lip-sync level metering.
 #
@@ -123,6 +123,15 @@ api:
             id(multi_turn) = false;
             id(chat_mode) = false;
             id(face).set_mood(kattio::MOOD_BORED);
+    # Called by the Pi Agent integration when the person ended the conversation ("thanks, that's all", "go back
+    # to sleep", said any way: the bridge's end check asks Jev): the reply plays, then no more listening.
+    - action: pi_agent_end
+      then:
+        - lambda: |-
+            ESP_LOGI("kattio", "The person ended the conversation: no more listening after the reply");
+            id(listen_quietly) = false;
+            id(multi_turn) = false;
+            id(chat_mode) = false;
     # Called by the Pi Agent integration when the cat heard background noise and chose to say nothing: no answer
     # is played, but it listens once more (same conversation) for someone it knows. The integration screens
     # what it hears then; nothing, or the TV again, and the conversation ends.
@@ -497,7 +506,7 @@ voice_assistant:
   on_stt_end:
     - lambda: 'if (id(timing_log).state) ESP_LOGI("timing", "+%5u ms  transcribed: %s", (unsigned) (millis() - id(va_t0)), x.c_str());'
     - script.execute: release_mic_for_speaker
-    # "...let's talk" switches on chat mode: keep listening after every answer until "stop" or silence
+    # "...let's talk" switches on chat mode: keep listening after every answer until the person ends it or is silent
     - lambda: |-
         std::string t = x;
         for (auto &ch : t) ch = (char) tolower((unsigned char) ch);
@@ -512,18 +521,9 @@ voice_assistant:
             id(chat_mode) = true;
           }
         }
-        // Dismissal phrases end the conversation right away, without an answer ("bye-bye" -> "bye bye")
-        for (auto &ch : t)
-          if (ch == '-' || ch == ',' || ch == '.' || ch == '!') ch = ' ';
-        static const char *const DISMISS[] = {"stop talking", "shut up", "bye bye", "go back to sleep",
-                                              "hold mund", "hold op med at snakke", "farvel", "gå i seng"};
-        for (auto *w : DISMISS) {
-          if (t.find(w) != std::string::npos) {
-            ESP_LOGI("kattio", "Dismissed (\"%s\"): ending the conversation", w);
-            id(stop_conversation).execute();
-            return;
-          }
-        }
+        // Whether the person wants the conversation to end is not decided here from words: the Pi Agent
+        // integration asks (Jev, the bridge's end check) and calls pi_agent_end. "Stop" while the cat talks is an
+        // interruption (handle_stop_word, turn detection).
         // Voice volume control, applied right away so the reply already plays at the new level
         static const char *const LOUDER[] = {"speak louder", "talk louder", "speak up", "louder please",
                                              "tal højere", "snak højere"};
@@ -779,7 +779,9 @@ script:
             - media_player.stop:
                 announcement: true
 
-  # "Stop" heard during a follow-up: end the conversation with a sigh
+  # "Stop" (the wake word model): a ringing timer goes off; while the cat talks it stops and listens (the
+  # conversation goes on); while it listens nothing happens (the words reach the speech-to-text anyway). Whether
+  # the person wants the conversation to end is the integration's call (pi_agent_end).
   - id: handle_stop_word
     then:
       - if:
@@ -788,7 +790,14 @@ script:
           then:
             - switch.turn_off: timer_ringing
           else:
-            - script.execute: stop_conversation
+            - if:
+                condition:
+                  media_player.is_announcing:
+                then:
+                  - lambda: 'ESP_LOGI("kattio", "\"Stop\" while talking: quiet, listening");'
+                  - script.execute: interrupted
+                else:
+                  - lambda: 'ESP_LOGD("kattio", "\"Stop\" while listening: nothing to stop");'
 
   # Interrupted while talking: stop, and listen again in the same conversation (same assistant, same id)
   - id: interrupted
@@ -809,7 +818,7 @@ script:
       - voice_assistant.start:
           wake_word: !lambda return id(conv_wake_word);
 
-  # "Stop", or a dismissal like "bye bye" / "go back to sleep": end the conversation (and multi-turn) now
+  # End the conversation (and multi-turn) now
   - id: stop_conversation
     then:
       - lambda: |-

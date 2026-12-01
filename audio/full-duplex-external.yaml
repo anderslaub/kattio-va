@@ -1,0 +1,150 @@
+# Audio hardware, full duplex with an external speaker: the box listens while it speaks, with echo cancellation,
+# and its voice comes from an I2S DAC + amplifier module on the dock's J5 header (the BOX-3's own speaker and its
+# amplifier stay off).
+#
+# esphome-audio-stack (MIT, https://github.com/n-IA-hane/esphome-audio-stack) runs two I2S buses at once:
+#   - receive (I2S0, the dock's audio bus): the ES7210 microphone ADC, standard I2S, MIC1 on the left slot;
+#   - send (I2S1, J5): the module's DAC (PCM5100A: no control interface, makes its own clock from BCK).
+# The BOX-3's hardware echo reference (the ES8311's output wired back into the ES7210) does not carry the external
+# speaker, so the echo canceller gets a software reference instead: the stack keeps what it sends to the speaker
+# and lines it up with what the microphone hears (aec_reference: ring_buffer).
+#
+# Wiring of the module (J5 seen from the outside, PIN 1 = G13 bottom-left; 3V3 on the right, leave it empty):
+#
+#    top:     G10 │ G14 │ G11 │ G43 │ GND │ 3V3
+#    bottom:  G13 │ G9  │ G12 │ G44 │ GND │ 3V3
+#
+#   Module BCK -> G9, WS -> G14, DIN -> G11, SD -> G12, GND -> J5 GND (signal ground)
+#   Module MC: not connected. Solder jumper S1 (de-emphasis): open.
+#   Module VCC/GND: 5 V tapped at the dock's USB-C input (not the header: it has 3V3 only), with 470-1000 uF
+#   across VCC/GND at the module. One speaker on L+/L- (a second one may go on R+/R-: both get the same sound).
+#   L+/L- and R+/R- are bridged amplifier outputs: never connect them to GND or to each other.
+#
+# Tuning, on the box, with the cat talking and someone talking over it (logs: "aec" and the echo cancellation
+# switch): a speaker box farther from the microphones delays the echo more. If "Stop" or an interruption is not
+# heard over the cat's voice, raise aec_reference_buffer_ms (80 -> 120 -> 160) and filter_length (8 -> 12).
+#
+# The audio task runs on core 0 (with Wi-Fi); the ESPHome loop, LVGL face and wake word run on core 1.
+
+external_components:
+  - source: github://n-IA-hane/esphome-audio-stack@v2026.11.0
+    components: [esp_audio_stack, esp_aec]
+
+esp32:
+  framework:
+    sdkconfig_options:
+      # The audio stack's libraries allocate with plain malloc: large blocks go to PSRAM, internal RAM stays
+      # free for DMA, Wi-Fi and the display
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_SPIRAM_USE_CAPS_ALLOC: "n"
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL: "65536"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+
+esp_aec:
+  id: aec
+  sample_rate: 16000
+  # a longer tail than with the built-in speaker: the external one is farther away, and the reference is software
+  filter_length: 8
+  # linear echo cancellation only: keeps the sound features the wake word model relies on
+  mode: sr_low_cost
+
+esp_audio_stack:
+  id: audio_stack
+  rx_bus:
+    i2s_num: 0
+    i2s_lrclk_pin: GPIO45
+    i2s_bclk_pin: GPIO17
+    i2s_mclk_pin: GPIO2
+    i2s_din_pin: GPIO16
+  tx_bus:
+    i2s_num: 1
+    i2s_lrclk_pin: GPIO14
+    i2s_bclk_pin: GPIO9
+    i2s_dout_pin: GPIO11
+  sample_rate: 48000
+  output_sample_rate: 16000
+  slot_bit_width: 16
+  bits_per_sample: 16
+  correct_dc_offset: true
+  # the ES7210 in standard I2S, as ESPHome's own driver sets it up (audio_adc below): the voice microphone on the
+  # right slot, as in the half-duplex setup
+  rx_slot_mode: stereo
+  mic_channel: right
+  processor_id: aec
+  aec_reference: ring_buffer
+  aec_reference_buffer_ms: 80
+  # No codec block: the stack's codec backend needs an output codec too, and the DAC module has none (it fails with
+  # "Cannot query effective TX codec layout"). The ES7210 is set up over I2C by ESPHome's driver instead.
+  buffers_in_psram: true
+  audio_task_stack_in_psram: true
+
+audio_adc:
+  - platform: es7210
+    i2c_id: i2c_bus
+    id: es7210_adc
+    bits_per_sample: 16bit
+    # +9 dB over the default (24 dB) so the wake word is caught from across the room
+    mic_gain: 33db
+    sample_rate: 48000
+
+microphone:
+  - platform: esp_audio_stack
+    id: box_mic
+
+speaker:
+  - platform: esp_audio_stack
+    id: box_speaker
+    # short, so the face's lip sync (metered before this buffer) stays close to what is heard
+    buffer_duration: 150ms
+  # a bigger speaker in a box takes more bass
+  - id: !extend voice_out
+    highpass: 100Hz
+
+media_player:
+  # no codec volume on this DAC: software volume, 1.0 = 0 dB (the limiter in voice_out keeps it from clipping),
+  # 0.55 = -22 dB
+  - id: !extend speaker_media_player
+    volume_min: 0.55
+    volume_max: 1.0
+
+switch:
+  - platform: esp_audio_stack
+    aec:
+      name: Echo cancellation
+      entity_category: config
+      restore_mode: RESTORE_DEFAULT_ON
+  # the BOX-3's own amplifier (GPIO46): off for good
+  - id: !extend speaker_enable
+    restore_mode: ALWAYS_OFF
+  # the module's SD: low mutes the DAC and switches both amplifiers off (no hiss between replies)
+  - platform: gpio
+    id: ext_amp_on
+    pin: GPIO12
+    restore_mode: ALWAYS_OFF
+    internal: true
+
+interval:
+  # the amplifier is on while the cat is in a conversation or plays something, and 3 s after; switched on
+  # already while it listens and thinks, so the first syllable of an answer is never cut off
+  - interval: 20ms
+    then:
+      - lambda: |-
+          static uint32_t last = 0;
+          const bool busy = id(va).is_running() || !id(box_speaker).is_stopped() ||
+                            id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ||
+                            id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+          if (busy) last = millis();
+          const bool want = busy || (last != 0 && millis() - last < 3000);
+          if (want != id(ext_amp_on).state) {
+            if (want) id(ext_amp_on).turn_on(); else id(ext_amp_on).turn_off();
+          }
+
+globals:
+  # the box listens while it speaks: the wake word (and "Stop") keep running during playback
+  - id: full_duplex
+    type: bool
+    initial_value: "true"

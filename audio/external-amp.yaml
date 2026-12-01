@@ -1,4 +1,4 @@
-# External speaker (optional, on top of audio/half-duplex.yaml; not made for full-duplex.yaml): an I2S DAC + amplifier
+# External speaker for a half-duplex box (on top of audio/half-duplex.yaml; full duplex: audio/full-duplex-external.yaml): an I2S DAC + amplifier
 # board on the dock's J5 header, e.g. the WeAct I2S Speaker Module (PCM5100A + 2x NS4150B), with its own 5 V.
 # Kattio's voice goes there instead of the BOX-3's tiny speaker, which is switched off.
 #
