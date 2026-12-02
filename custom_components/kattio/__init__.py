@@ -80,10 +80,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})["collector"] = collector
 
     for pi in hass.config_entries.async_entries("pi_agent"):
-        if pi.options.get("announce", True):
+        # Pi Agent 0.10+: "auto" (and the old true) means off while Kattio delivers; only "on" announces twice
+        if pi.options.get("announce") == "on":
             _LOGGER.warning(
-                "Pi Agent (%s) announces results itself: turn off its 'Announce what the assistant says by itself' "
-                "option, or results are delivered twice",
+                "Pi Agent (%s) announces results itself: set its 'Announce what the assistant says by itself' "
+                "option to auto or off, or results are delivered twice",
                 pi.title,
             )
     entry.async_on_unload(entry.add_update_listener(_async_options_changed))
