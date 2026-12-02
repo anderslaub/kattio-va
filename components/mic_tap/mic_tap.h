@@ -34,6 +34,9 @@ class MicTap : public microphone::Microphone, public Component {
   void silence_now();
   /// Sound again
   void unsilence();
+  /// Sound again, and pass on what was silenced since silence_now() (as far as the history goes) as a replay:
+  /// words said after the silence began are not lost (e.g. the speaker went on after an end of turn)
+  void unsilence_and_replay();
   bool is_silenced() const { return this->silence_from_ != NONE; }
   bool is_replaying() const { return this->replaying_; }
 

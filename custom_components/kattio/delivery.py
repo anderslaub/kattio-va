@@ -2,10 +2,16 @@
 hamster, a prompt run by an automation, a message passed on) goes to the right person, where they are:
 
 1. the conversation is open in one of their Kattio pages, visible and used within the last minute: shown there;
-2. it is a voice box's conversation that had a request within the last minute: said on the box;
+2. it is a voice box's conversation that had a request within the last minute: said on the box (with
+   `assist_satellite.start_conversation` when the notice expects an answer, so the box listens for it; otherwise
+   announced);
 3. otherwise a notification on their phones (Companion app) and browsers (Web Push), which opens the
-   conversation; the message is added to the conversation in their history first. Wake-ups with a box are also
-   said on it.
+   conversation. Wake-ups with a box are also said on it.
+
+Whatever the route, the message is added to the receiver's conversation in their history (with its own message
+id, which the page keeps too), so it is there when the conversation is opened later. Afterwards the bus event
+`conversation_trace` {type: "notice", thread, satellite, route: page|box|phone|none, listen, kind,
+conversation_id} says where it went (the Pi Agent binds the satellite to the notice's thread with it).
 
 The receiver: the person a message is for; for a prompt run by an automation (kattio.run_prompt), the person it
 was run for, or the owner when Kattio started it itself; else the user whose page conversation it is; else the
@@ -24,9 +30,9 @@ from urllib.parse import quote
 from homeassistant.components import persistent_notification
 from homeassistant.core import Event, HomeAssistant
 
-from . import live as live_mod, webpush
+from . import live as live_mod, trace, webpush
 from .const import CONF_OWNER, CONF_TITLE, PANEL_URL_PATH
-from .history import DATA_HISTORY, History
+from .history import DATA_HISTORY, History, message_id
 from .people import Person, find_person, get_person, person_for_user, phones
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,7 +66,35 @@ async def async_handle(hass: HomeAssistant, options: dict[str, Any], event: Even
 
 
 async def async_deliver(hass: HomeAssistant, options: dict[str, Any], data: dict[str, Any]) -> list[str]:
-    """Deliver one notice; where it went ("page", "box", "phone:<service>", "browsers", "history", "persistent")"""
+    """Deliver one notice; where it went ("page", "box", "phone:<service>", "browsers", "history", "persistent").
+    The trace event says where it went"""
+    outcome: dict[str, Any] = {"satellite": None, "listen": False}
+    went = await _async_deliver(hass, options, data, outcome)
+    if went or str(data.get("text") or data.get("display") or "").strip():
+        route = (
+            "page" if "page" in went
+            else "box" if "box" in went
+            else "phone" if any(w.startswith("phone:") or w == "browsers" for w in went)
+            else "none"
+        )
+        trace.fire(
+            hass,
+            {
+                "type": "notice",
+                "kind": str(data.get("kind") or "notice"),
+                "route": route,
+                "thread": data.get("thread"),
+                "satellite": outcome["satellite"] if route in ("page", "box") else None,
+                "listen": bool(outcome["listen"]) if route == "box" else False,
+                "conversation_id": data.get("conversation_id") or data.get("open_conversation_id"),
+            },
+        )
+    return went
+
+
+async def _async_deliver(
+    hass: HomeAssistant, options: dict[str, Any], data: dict[str, Any], outcome: dict[str, Any]
+) -> list[str]:
     spoken = str(data.get("text") or "").strip()[:MAX_TEXT]
     text = str(data.get("display") or spoken).strip()[:MAX_TEXT]
     if not text:
@@ -97,19 +131,35 @@ async def async_deliver(hass: HomeAssistant, options: dict[str, Any], data: dict
     person = person or owner
     user_id = user_id or (person.user_id if person else None)
 
-    # 1. an open page with someone there
+    # 1. an open page with someone there (the page keeps the message with the history's id)
     if user_id and live and (pages := live.present(user_id, ids)):
-        live.send(pages, {"type": "message", "kind": kind, "conversation_id": pages[0].conversation_id, "text": text})
-        return ["page"]
+        shown = pages[0].conversation_id
+        mid = _add_to_history(history, user_id, shown, kind, text, data) if history and shown else None
+        live.send(
+            pages,
+            {"type": "message", "kind": kind, "conversation_id": shown, "text": text, "message_id": mid or message_id()},
+        )
+        outcome["satellite"] = f"page:{user_id}"
+        return ["page", "history"] if mid else ["page"]
 
     went: list[str] = []
     satellite = data.get("satellite_id")
     quiet = data.get("quiet_s")
+    expects = data.get("expects_answer")
+    say = spoken or text
+    # older agent services don't say whether an answer is expected: a question mark, then
+    expects_answer = bool(expects) if expects is not None else say.rstrip().endswith("?")
     # 2. a box conversation with someone there
     if satellite and kind != "message" and isinstance(quiet, (int, float)) and quiet < ACTIVE_S:
-        if await _async_say(hass, satellite, spoken or text, kind):
-            return ["box"]
-    if satellite and kind in ALSO_ON_BOX and await _async_say(hass, satellite, spoken or text, kind):
+        if (how := await _async_say(hass, satellite, say, kind, expects_answer)) is not None:
+            outcome.update(satellite=satellite, listen=how == "start_conversation")
+            went.append("box")
+            # also in the history, to be there when the conversation is opened on a page
+            if user_id and open_id and history and _add_to_history(history, user_id, open_id, kind, text, data):
+                went.append("history")
+            return went
+    if satellite and kind in ALSO_ON_BOX and (how := await _async_say(hass, satellite, say, kind, expects_answer)):
+        outcome.update(satellite=satellite, listen=how == "start_conversation")
         went.append("box")
 
     # 3. a notification, opening the conversation
@@ -118,12 +168,14 @@ async def async_deliver(hass: HomeAssistant, options: dict[str, Any], data: dict
         title = f"{title}: from {data['from']}"
     elif data.get("title"):
         title = f"{title}: {data['title']}"
-    if user_id and open_id and history and _add_to_history(history, user_id, open_id, kind, text, data):
+    mid = None
+    if user_id and open_id and history and (mid := _add_to_history(history, user_id, open_id, kind, text, data)):
         went.append("history")
     link = open_id if user_id and open_id else None
     if person:
         for phone in phones(hass, person):
-            payload = _phone_payload(phone.ios, title, text, link, bool(live and user_id and live.uses_app(user_id)))
+            app = bool(live and user_id and live.uses_app(user_id, phone))
+            payload = _phone_payload(phone.ios, title, text, link, app)
             try:
                 await hass.services.async_call("notify", phone.service, payload, blocking=True)
                 went.append(f"phone:{phone.service}")
@@ -137,7 +189,10 @@ async def async_deliver(hass: HomeAssistant, options: dict[str, Any], data: dict
             went.append("browsers")
     if user_id and live:
         # open pages of this user (another conversation, or hidden) show it as a banner
-        live.broadcast(user_id, {"type": "notice", "kind": kind, "conversation_id": link, "text": text, "title": title})
+        live.broadcast(
+            user_id,
+            {"type": "notice", "kind": kind, "conversation_id": link, "text": text, "title": title, "message_id": mid},
+        )
     if not any(w.startswith("phone:") or w == "browsers" for w in went):
         persistent_notification.async_create(hass, text, title=title)
         went.append("persistent")
@@ -165,43 +220,49 @@ def _phone_payload(ios: bool, title: str, text: str, conversation_id: str | None
 
 def _add_to_history(
     history: History, user_id: str, conversation_id: str, kind: str, text: str, data: dict[str, Any]
-) -> bool:
-    """The message goes into the receiver's conversation (a new one if needed), to be there when it is opened"""
+) -> str | None:
+    """The message goes into the receiver's conversation (a new one if needed), to be there when it is opened.
+    Returns the message's id (None: the conversation is someone else's)"""
     old = history.conversations.get(conversation_id)
     if old is not None and old["user_id"] != user_id:
-        return False
-    messages = list(old["messages"]) if old else []
+        return None
+    added: list[dict[str, str]] = []
     title = None
     if kind == "message":
         note = f"Passed on from {data['from']}" if data.get("from") else "Passed on"
-        messages.append({"role": "note", "text": note})
+        added.append({"role": "note", "text": note})
         title = f"Message from {data['from']}" if data.get("from") else "A message"
     elif kind == "prompt" and old is None:
         name = str(data.get("title") or "A prompt")
         if data.get("started_by") == "self":
-            messages.append({"role": "note", "text": f"{name}: Kattio started this by itself"})
+            added.append({"role": "note", "text": f"{name}: Kattio started this by itself"})
         else:
-            messages.append({"role": "note", "text": f"{name}: started by an automation"})
+            added.append({"role": "note", "text": f"{name}: started by an automation"})
             if data.get("prompt"):
-                messages.append({"role": "user", "text": str(data["prompt"])[:MAX_TEXT]})
+                added.append({"role": "user", "text": str(data["prompt"])[:MAX_TEXT]})
         title = name
-    messages.append({"role": "assistant", "text": text})
-    history.save(user_id, conversation_id, messages, title if old is None else None)
-    return True
+    mid = message_id()
+    added = [{**m, "id": message_id()} for m in added] + [{"id": mid, "role": "assistant", "text": text}]
+    history.save(user_id, conversation_id, added, title if old is None else None)
+    return mid
 
 
-async def _async_say(hass: HomeAssistant, satellite: str, text: str, kind: str) -> bool:
-    """Said on the voice box; a question listens for the answer"""
+async def _async_say(hass: HomeAssistant, satellite: str, text: str, kind: str, expects_answer: bool) -> str | None:
+    """Said on the voice box: a notice that expects an answer starts a conversation (the box listens for it), any
+    other is announced. Returns how ("start_conversation" or "announce"), None when it could not be said"""
     state = hass.states.get(satellite)
     if state is None:
-        return False
-    question = text.rstrip().endswith("?") and int(state.attributes.get("supported_features", 0)) & 2
+        return None
+    listen = expects_answer and bool(int(state.attributes.get("supported_features", 0)) & 2)
     try:
-        if question:
+        if listen:
             await hass.services.async_call(
                 "assist_satellite",
                 "start_conversation",
-                {"start_message": text, "extra_system_prompt": f"You just spoke up by yourself ({kind}) and said: {text}"},
+                {
+                    "start_message": text,
+                    "extra_system_prompt": f"You just spoke up by yourself ({kind}) and said: {text}",
+                },
                 target={"entity_id": satellite},
                 blocking=True,
             )
@@ -212,5 +273,5 @@ async def _async_say(hass: HomeAssistant, satellite: str, text: str, kind: str) 
             )
     except Exception:  # noqa: BLE001 - falls back to a notification
         _LOGGER.warning("Could not speak on %s", satellite, exc_info=True)
-        return False
-    return True
+        return None
+    return "start_conversation" if listen else "announce"

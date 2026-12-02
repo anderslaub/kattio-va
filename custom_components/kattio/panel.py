@@ -1,7 +1,8 @@
 """The Kattio panel: a page in Home Assistant's sidebar (and the Companion apps) to talk to the assistant.
 
 The page itself is built from panel/ (repository root) into www/. Everything the page needs to know comes from the
-integration's options (passed as the panel's config), so nothing about a particular home is in the code.
+integration's options and the conversation tuning (passed as the panel's config), so nothing about a particular home
+is in the code. When the tuning changes, the panel is registered again: open pages get the new config.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
+from . import tuning as tuning_mod
 from .const import (
     CONF_ICON,
     CONF_PIPELINE,
@@ -22,6 +24,7 @@ from .const import (
     CONF_USERS,
     DEFAULT_OPTIONS,
     DOMAIN,
+    MAX_MESSAGES,
     PANEL_ELEMENT,
     PANEL_MODULE,
     PANEL_URL_PATH,
@@ -48,10 +51,25 @@ async def async_register(hass: HomeAssistant, options: dict[str, Any]) -> None:
     """Serve the page's files (once) and add the panel with these options"""
     opts = {**DEFAULT_OPTIONS, **options}
     store = hass.data.setdefault(DOMAIN, {})
+    store["panel_options"] = opts
     if not store.get("static"):
         await hass.http.async_register_static_paths([StaticPathConfig(STATIC_URL, str(WWW), cache_headers=True)])
         store["static"] = True
     version = await hass.async_add_executor_job(_version, WWW)
+    store["panel_version"] = version
+    await _async_register_panel(hass, opts, version)
+
+
+async def async_refresh(hass: HomeAssistant) -> None:
+    """The panel's config again (the tuning changed)"""
+    store = hass.data.get(DOMAIN) or {}
+    if (opts := store.get("panel_options")) is None:
+        return
+    frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)
+    await _async_register_panel(hass, opts, store.get("panel_version", "0"))
+
+
+async def _async_register_panel(hass: HomeAssistant, opts: dict[str, Any], version: str) -> None:
     await panel_custom.async_register_panel(
         hass,
         frontend_url_path=PANEL_URL_PATH,
@@ -67,6 +85,11 @@ async def async_register(hass: HomeAssistant, options: dict[str, Any]) -> None:
             "users": list(opts[CONF_USERS] or []),
             # a turn detection service is set (where it is stays on the server)
             "turn_detection": bool(str(opts.get(CONF_TURN_SERVER) or "").strip()),
+            # the conversation tuning's values the page and the app use (turn.listen.*, interrupt.replay_lead_ms,
+            # turn.end.max_turn_s) and its hash
+            "tuning": tuning_mod.panel_values(tuning_mod.current(hass)),
+            # messages kept per conversation (the history's cap)
+            "max_messages": MAX_MESSAGES,
         },
     )
 
@@ -74,3 +97,4 @@ async def async_register(hass: HomeAssistant, options: dict[str, Any]) -> None:
 def async_unregister(hass: HomeAssistant) -> None:
     """Remove the panel (the files stay served until Home Assistant restarts; harmless)"""
     frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)
+    (hass.data.get(DOMAIN) or {}).pop("panel_options", None)

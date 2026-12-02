@@ -9,6 +9,7 @@ its VAD ends the turn the normal way. Any service that speaks the small UDP prot
 Actions: turn_stream.listen (a listening turn starts; starts the conversation stream), turn_stream.listen_done,
 turn_stream.wake_word_heard (the next conversation was started by a wake word: it begins with the wake word's audio,
 and the service may decline it: on_elsewhere),
+turn_stream.resume_listening (after on_continuation: the same turn listens again),
 turn_stream.speaking / turn_stream.not_speaking, turn_stream.stop (the conversation is over; also happens by
 itself after idle_timeout without listening or speaking).
 """
@@ -29,6 +30,7 @@ CONF_ON_END_OF_TURN = "on_end_of_turn"
 CONF_ON_INTERRUPT = "on_interrupt"
 CONF_IDLE_TIMEOUT = "idle_timeout"
 CONF_ON_ELSEWHERE = "on_elsewhere"
+CONF_ON_CONTINUATION = "on_continuation"
 CONF_PREROLL = "wake_word_audio"
 
 turn_stream_ns = cg.esphome_ns.namespace("turn_stream")
@@ -67,6 +69,10 @@ CONFIG_SCHEMA = cv.All(cv.Schema(
         # The person is talking to the assistant on another device (they said the wake word to it, or started a
         # conversation there on purpose): end this conversation quietly. The stream has stopped already.
         cv.Optional(CONF_ON_ELSEWHERE): automation.validate_automation(single=True),
+        # The speaker went on talking soon after an end of turn (`after_ms`: ms since the end of turn): the same
+        # turn goes on. Listen on (turn_stream.resume_listening, while the assistant still has the request open) or
+        # take the words in a new turn.
+        cv.Optional(CONF_ON_CONTINUATION): automation.validate_automation(single=True),
         # How much audio from before a wake word goes with the conversation (PSRAM; 0s: none)
         cv.Optional(CONF_PREROLL, default="2s"): cv.All(
             cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=4))
@@ -87,6 +93,9 @@ ACTION_SCHEMA = cv.Schema({cv.GenerateID(): cv.use_id(TurnStream)})
 
 automation.register_apply_action("turn_stream.listen", ACTION_SCHEMA, automation.ApplyCall("listen()"))
 automation.register_apply_action("turn_stream.listen_done", ACTION_SCHEMA, automation.ApplyCall("listen_done()"))
+automation.register_apply_action(
+    "turn_stream.resume_listening", ACTION_SCHEMA, automation.ApplyCall("resume_listening()")
+)
 automation.register_apply_action("turn_stream.speaking", ACTION_SCHEMA, automation.ApplyCall("set_speaking(true)"))
 automation.register_apply_action(
     "turn_stream.not_speaking", ACTION_SCHEMA, automation.ApplyCall("set_speaking(false)")
@@ -123,3 +132,7 @@ async def to_code(config):
         )
     if CONF_ON_ELSEWHERE in config:
         await automation.build_automation(var.get_elsewhere_trigger(), [], config[CONF_ON_ELSEWHERE])
+    if CONF_ON_CONTINUATION in config:
+        await automation.build_automation(
+            var.get_continuation_trigger(), [(cg.uint32, "after_ms")], config[CONF_ON_CONTINUATION]
+        )

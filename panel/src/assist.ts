@@ -24,8 +24,11 @@ export interface ReplyHandlers {
   /** More of the reply's text (streamed as the agent writes it); `newMessage` when the agent starts a new message, e.g.
    * after using a tool */
   onText(text: string, newMessage: boolean): void;
-  /** The reply is complete: its full text when the agent did not stream it, and the conversation to continue */
-  onDone(result: { speech: string; conversationId: string | null }): void;
+  /**
+   * The reply is complete: its full text when the agent did not stream it, the conversation to continue, and
+   * whether the agent wants the conversation to go on (Home Assistant's continue_conversation)
+   */
+  onDone(result: { speech: string; conversationId: string | null; continueConversation: boolean }): void;
   onError(message: string): void;
 }
 
@@ -58,7 +61,11 @@ export function replyReader(handlers: ReplyHandlers): (ev: PipelineEvent) => boo
         if (out.response?.response_type === "error" && !streamed) {
           handlers.onError(speech || "The assistant could not answer.");
         } else {
-          handlers.onDone({ speech, conversationId: out.conversation_id ?? null });
+          handlers.onDone({
+            speech,
+            conversationId: out.conversation_id ?? null,
+            continueConversation: out.continue_conversation === true,
+          });
         }
         finished = true;
         break;

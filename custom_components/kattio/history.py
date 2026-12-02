@@ -1,8 +1,12 @@
 """Conversation history: each Home Assistant user's recent conversations with the assistant, kept by Home Assistant.
 
 The page saves a conversation after each answer and lists, opens and deletes them through the websocket commands
-below. Everyone sees and continues only their own; administrators can also read everyone else's (not continue
-them). Only the most recent conversations of each user are kept.
+below. Every message has an id (made by whoever wrote it: the page, the app, or this integration for what Kattio
+said by itself); a save is merged into what is kept by these ids (a message with a known id is updated in place,
+a new one is added at the end), so a notice added here while the page talks is not lost when the page saves its
+copy. A save without ids (an older page) replaces the messages, as before. One cap: the last MAX_MESSAGES.
+
+Everyone sees and continues only their own; administrators can also read everyone else's (not continue them). Only the most recent conversations of each user are kept.
 
 The assistant's own memory of a conversation is the conversation agent's business: the page continues a conversation
 by its id, and the agent may (or may not) still remember it.
@@ -11,6 +15,7 @@ by its id, and the agent may (or may not) still remember it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import secrets
 import time
 from typing import Any
 
@@ -20,7 +25,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import DOMAIN, MAX_MESSAGES
 
 STORAGE_KEY = f"{DOMAIN}.conversations"
 STORAGE_VERSION = 1
@@ -28,10 +33,31 @@ SAVE_DELAY_S = 2
 
 # Kept per user: the most recently active conversations
 KEEP_PER_USER = 20
-MAX_MESSAGES = 200
 MAX_TEXT = 20_000
 TITLE_LENGTH = 80
 ROLES = ("user", "assistant", "note", "error")
+MAX_ID = 64
+
+
+def message_id() -> str:
+    return f"m-{secrets.token_hex(6)}"
+
+
+def _with_ids(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [m if m.get("id") else {**m, "id": message_id()} for m in messages]
+
+
+def merge(old: list[dict[str, str]], new: list[dict[str, str]]) -> list[dict[str, str]]:
+    """new into old by message id: known ids updated in place, the others added at the end (in their order)"""
+    merged = [dict(m) for m in old]
+    where = {m["id"]: i for i, m in enumerate(merged) if m.get("id")}
+    for m in new:
+        if (i := where.get(m["id"])) is not None:
+            merged[i] = dict(m)
+        else:
+            where[m["id"]] = len(merged)
+            merged.append(dict(m))
+    return merged
 
 DATA_HISTORY = f"{DOMAIN}_history"
 DATA_COMMANDS = f"{DOMAIN}_history_commands"
@@ -58,8 +84,13 @@ class History:
 
     @callback
     def save(self, user_id: str, conversation_id: str, messages: list[dict[str, str]], title: str | None) -> None:
+        """Keep a conversation: merged by message id when every message has one, else replaced"""
         now = time.time()
         old = self.conversations.get(conversation_id)
+        if old is not None and messages and all(m.get("id") for m in messages):
+            messages = merge(_with_ids(old["messages"]), messages)
+        else:
+            messages = _with_ids(messages)
         self.conversations[conversation_id] = {
             "user_id": user_id,
             "title": (title or (old or {}).get("title") or _title(messages))[:TITLE_LENGTH],
@@ -96,6 +127,9 @@ async def async_setup(hass: HomeAssistant, users: list[str]) -> None:
         store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True)
         saved = await store.async_load() or {}
         history = History(store, dict(saved.get("conversations", {})))
+        # kept before messages had ids: they get theirs now
+        for c in history.conversations.values():
+            c["messages"] = _with_ids(c.get("messages") or [])
         hass.data[DATA_HISTORY] = history
     history.users = list(users)
     if not hass.data.get(DATA_COMMANDS):
@@ -189,7 +223,13 @@ async def ws_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection
         vol.Required("type"): "kattio/history/save",
         vol.Required("conversation_id"): vol.All(str, vol.Length(min=1, max=100)),
         vol.Required("messages"): vol.All(
-            [{vol.Required("role"): vol.In(ROLES), vol.Required("text"): vol.All(str, vol.Length(max=MAX_TEXT))}],
+            [
+                {
+                    vol.Optional("id"): vol.All(str, vol.Length(min=1, max=MAX_ID)),
+                    vol.Required("role"): vol.In(ROLES),
+                    vol.Required("text"): vol.All(str, vol.Length(max=MAX_TEXT)),
+                }
+            ],
             vol.Length(max=MAX_MESSAGES),
         ),
         vol.Optional("title"): vol.All(str, vol.Length(max=TITLE_LENGTH)),
@@ -205,7 +245,10 @@ def ws_save(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
     if old is not None and old["user_id"] != me:
         connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Another user's conversation")
         return
-    messages = [{"role": m["role"], "text": m["text"]} for m in msg["messages"]]
+    messages = [
+        {"id": m["id"], "role": m["role"], "text": m["text"]} if m.get("id") else {"role": m["role"], "text": m["text"]}
+        for m in msg["messages"]
+    ]
     if not messages:
         connection.send_result(msg["id"])
         return

@@ -31,10 +31,11 @@ import {
   listConversations,
   saveConversation,
   newConversationId,
+  newMessageId,
   whenText,
   type ConversationSummary,
 } from "./history";
-import { microphoneSupported, startTalk, type Talk, type TalkState } from "./talk";
+import { microphoneSupported, startTalk, talkTuning, type Talk, type TalkState } from "./talk";
 
 interface PanelConfig {
   title?: string;
@@ -43,10 +44,17 @@ interface PanelConfig {
   users?: string[];
   /** The integration relays a spoken conversation to a turn detection service */
   turn_detection?: boolean;
+  /** The conversation tuning's values the page uses (turn.listen.*, turn.end.max_turn_s, interrupt.replay_lead_ms) */
+  tuning?: { hash?: string; values?: Record<string, unknown> };
+  /** Messages kept per conversation (the history's cap: the same everywhere) */
+  max_messages?: number;
 }
 
 interface Message {
+  /** For drawing the list */
   id: number;
+  /** Its id in the history (kept with it: the history merges saves by it) */
+  mid: string;
   /** note: something about the conversation, not part of it (nothing heard, an answer stopped) */
   role: "user" | "assistant" | "error" | "note";
   text: string;
@@ -58,7 +66,8 @@ interface HassWithTheme extends Hass {
 }
 
 const STORE_KEY = "kattio-panel:conversation:v1";
-const KEEP_MESSAGES = 100;
+/** Messages kept when Home Assistant does not say (its history's cap) */
+const KEEP_MESSAGES = 200;
 /** At the end of the conversation when this close to it */
 const END_PX = 24;
 /** The face and the conversation side by side from this width (and when wider than tall) */
@@ -232,7 +241,8 @@ class KattioPanel extends LitElement {
       if (log) this._logResize.observe(log);
       this._observedLog = log ?? undefined;
     }
-    if (!this._readOnly) this._live?.showing(this._conversationId);
+    // reading someone else's: the page shows none of the user's own (their notices go to the history)
+    this._live?.showing(this._readOnly ? null : this._conversationId);
     if (changed.has("_messages")) {
       if (this._follow && !this._touching) this._scrollToEnd(this._smooth);
       else if (this._messages.length) this._behind = true;
@@ -421,8 +431,8 @@ class KattioPanel extends LitElement {
           <div class="note">
             ${s.start === "speak"
               ? html`A wake word comes in a later version. Until then the page opens in text mode: tap the
-                  microphone to start talking (it listens again after every answer, until you're quiet or say
-                  "bye bye").`
+                  microphone to start talking (it listens again after every answer, until you're quiet or Kattio
+                  ends the conversation).`
               : html`Opens quietly: nothing is said out loud, and the microphone stays off until you tap it.`}
           </div>
         </div>
@@ -543,18 +553,28 @@ class KattioPanel extends LitElement {
 
   /** A live message from Home Assistant: in the open conversation, or a banner for another one */
   private readonly _onLive = (m: LiveMessage) => {
-    if (m.type === "message" && m.conversation_id && m.conversation_id === this._conversationId && !this._readOnly) {
+    const mine = !!m.conversation_id && m.conversation_id === this._conversationId && !this._readOnly;
+    const message: Message = { id: nextId++, mid: m.message_id || newMessageId(), role: "assistant", text: m.text };
+    if (mine && this._messages.some((x) => x.mid === message.mid)) return;
+    if (m.type === "message" && mine) {
       this._smooth = true;
-      this._messages = [...this._messages, { id: nextId++, role: "assistant", text: m.text }];
+      this._messages = [...this._messages, message];
+      // kept in the history under the same id: saving merges it, never twice
       this._save();
       return;
     }
-    if (m.conversation_id === this._conversationId && !this._readOnly) {
+    if (mine) {
       // already here, and kept in the history by Home Assistant: just show it
-      this._messages = [...this._messages, { id: nextId++, role: "assistant", text: m.text }];
+      this._messages = [...this._messages, message];
       this._save(false);
       return;
     }
+    // reading someone else's conversation: one's own (kept aside) gets it, and it shows as a banner
+    const aside = this._ownAside;
+    if (this._readOnly && aside && m.conversation_id && m.conversation_id === aside.conversationId) {
+      if (!aside.messages.some((x) => x.mid === message.mid)) aside.messages = [...aside.messages, message];
+    }
+    // a notice without a conversation (or for another one): a banner, never added to the one on screen
     this._banner = m;
   };
 
@@ -631,7 +651,9 @@ class KattioPanel extends LitElement {
           · ${Math.ceil(c.count / 2)} ${c.count > 2 ? "questions" : "question"}${current ? " · open now" : ""}
         </div>
       </button>
-      ${confirming
+      ${current && this._talk
+        ? nothing
+        : confirming
         ? html`<button class="pill danger" @click=${() => this._delete(c)}>Delete</button>`
         : html`<button
             class="icon small"
@@ -705,6 +727,11 @@ class KattioPanel extends LitElement {
 
   private async _delete(c: ConversationSummary): Promise<void> {
     this._confirmDelete = null;
+    // the conversation being talked in is not deleted under it (it would go on in a new one, half kept)
+    if (c.id === this._conversationId && !this._readOnly && (this._talk || this._busy)) {
+      this._historyError = "End the conversation first, then delete it.";
+      return;
+    }
     try {
       await deleteConversation(this.hass, c.id);
     } catch (err: any) {
@@ -761,11 +788,11 @@ class KattioPanel extends LitElement {
     if (!text || this._busy || !this.hass) return;
     this._draft = "";
     this._busy = true;
-    const reply: Message = { id: nextId++, role: "assistant", text: "", pending: true };
+    const reply: Message = { id: nextId++, mid: newMessageId(), role: "assistant", text: "", pending: true };
     this._smooth = true;
     this._follow = true;
     this._behind = false;
-    this._messages = [...this._messages, { id: nextId++, role: "user", text }, reply];
+    this._messages = [...this._messages, { id: nextId++, mid: newMessageId(), role: "user", text }, reply];
     this._face?.setState("thinking");
 
     const refresh = () => (this._messages = [...this._messages]);
@@ -791,7 +818,7 @@ class KattioPanel extends LitElement {
         onError: (message) => {
           reply.pending = false;
           if (!reply.text) this._messages = this._messages.filter((m) => m !== reply);
-          this._messages = [...this._messages, { id: nextId++, role: "error", text: message }];
+          this._messages = [...this._messages, { id: nextId++, mid: newMessageId(), role: "error", text: message }];
           this._face?.setState("error");
         },
       },
@@ -821,8 +848,8 @@ class KattioPanel extends LitElement {
   };
 
   /**
-   * A spoken conversation, as with a box: listen, answer out loud, listen again, until nobody speaks, a goodbye or a
-   * tap. Each request shows as what was heard and the answer.
+   * A spoken conversation, as with a box: listen, answer out loud, listen again while the agent wants the
+   * conversation to go on, until nobody speaks or a tap. Each request shows as what was heard and the answer.
    */
   private _startTalk(): void {
     if (this._busy || !this.hass || this._talk) return;
@@ -839,7 +866,7 @@ class KattioPanel extends LitElement {
     /** The request's answer, shown once there is something of it */
     const showReply = () => {
       if (!reply) {
-        reply = { id: nextId++, role: "assistant", text: "", pending: true };
+        reply = { id: nextId++, mid: newMessageId(), role: "assistant", text: "", pending: true };
         this._messages = [...this._messages, reply];
       }
       return reply;
@@ -851,12 +878,15 @@ class KattioPanel extends LitElement {
         .map((m) => (m.pending ? { ...m, pending: false } : m));
     };
 
+    // someone is there while the talk goes on, however long since the page was touched
+    this._live?.talking(true);
     this._talk = startTalk(
       this.hass,
       {
         pipeline: this._config.pipeline,
         conversationId: () => this._ensureConversationId(),
         turnDetection: !!this._config.turn_detection,
+        tuning: talkTuning(this._config.tuning),
       },
       {
         onState: (state) => {
@@ -864,9 +894,11 @@ class KattioPanel extends LitElement {
           if (state !== "starting") this._face?.setState(state);
           else this._face?.setState("listening");
         },
+        onSpeech: () => this._live?.used(),
         onTurn: () => {
+          this._live?.used();
           settle();
-          heard = { id: nextId++, role: "user", text: "", pending: true };
+          heard = { id: nextId++, mid: newMessageId(), role: "user", text: "", pending: true };
           reply = undefined;
           this._messages = [...this._messages, heard];
         },
@@ -898,7 +930,7 @@ class KattioPanel extends LitElement {
         onError: (message) => {
           failed = true;
           settle();
-          this._messages = [...this._messages, { id: nextId++, role: "error", text: message }];
+          this._messages = [...this._messages, { id: nextId++, mid: newMessageId(), role: "error", text: message }];
           this._face?.setState("error");
         },
         onInterrupted: () => {
@@ -913,12 +945,13 @@ class KattioPanel extends LitElement {
           const stoppedMidway = !!heard?.text && !!reply?.pending;
           settle();
           if (reason === "stopped" && stoppedMidway) {
-            this._messages = [...this._messages, { id: nextId++, role: "note", text: "Stopped." }];
+            this._messages = [...this._messages, { id: nextId++, mid: newMessageId(), role: "note", text: "Stopped." }];
           } else if (reason === "elsewhere") {
-            this._messages = [...this._messages, { id: nextId++, role: "note", text: "Continued on another device." }];
+            this._messages = [...this._messages, { id: nextId++, mid: newMessageId(), role: "note", text: "Continued on another device." }];
           }
           if (!failed) this._face?.setState("idle");
           this._talk = undefined;
+          this._live?.talking(false);
           this._voicePhase = "off";
           this._busy = false;
           this._save();
@@ -1016,8 +1049,8 @@ class KattioPanel extends LitElement {
     const userId = this.hass?.user?.id ?? "";
     const messages = this._messages
       .filter((m) => !m.pending)
-      .slice(-KEEP_MESSAGES)
-      .map(({ role, text }) => ({ role, text }));
+      .slice(-(this._config.max_messages || KEEP_MESSAGES))
+      .map(({ mid, role, text }) => ({ id: mid, role, text }));
     const conversation: SavedConversation = { conversationId: this._conversationId, messages };
     try {
       sessionStorage.setItem(STORE_KEY, JSON.stringify({ userId, ...conversation }));
@@ -1092,7 +1125,7 @@ class KattioPanel extends LitElement {
   private _show(conversation: SavedConversation): void {
     this._messages = conversation.messages
       .filter((m) => m && typeof m.text === "string" && ["user", "assistant", "note", "error"].includes(m.role))
-      .map((m) => ({ id: nextId++, role: m.role as Message["role"], text: m.text }));
+      .map((m) => ({ id: nextId++, mid: m.id || newMessageId(), role: m.role as Message["role"], text: m.text }));
     this._conversationId = conversation.conversationId ?? null;
     this._follow = true;
     this._behind = false;

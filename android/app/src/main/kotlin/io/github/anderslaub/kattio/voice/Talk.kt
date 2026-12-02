@@ -10,8 +10,10 @@ import kotlin.math.sqrt
 /**
  * A spoken conversation, as with a Kattio box (the app's copy of the panel's panel/src/talk.ts, for the car screen):
  * the microphone stays open for the whole conversation, each request goes through Home Assistant's Assist pipeline
- * (speech to text, the agent, the answer out loud), and after each answer it listens again, until nobody says
- * anything, a goodbye ("bye bye", "stop talking"), or [stop].
+ * (speech to text, the agent, the answer out loud), and after each answer it listens again as long as the agent wants
+ * the conversation to go on (Home Assistant's continue_conversation: the agent decides what was meant, never a list
+ * of words here), until nobody says anything, or [stop]. Its timings come from the conversation tuning
+ * ([TalkTuning], from the panel's config), else today's defaults.
  *
  * With a turn detection service (the Kattio integration's "Turn detection server"), the microphone also goes there,
  * through the integration (custom_components/kattio/voice.py): it says when the speaker is done, and when someone
@@ -29,7 +31,10 @@ class Talk(
 ) {
   enum class State { STARTING, LISTENING, THINKING, SPEAKING }
 
-  /** STOPPED: by the app; QUIET: nobody spoke; DISMISSED: a goodbye; ELSEWHERE: went on on another device */
+  /**
+   * STOPPED: by the app; QUIET: nobody spoke; DISMISSED: the agent ended the conversation (it did not ask for it to go
+   * on); ELSEWHERE: went on on another device
+   */
   enum class End { STOPPED, QUIET, DISMISSED, ERROR, ELSEWHERE }
 
   class Options(
@@ -37,6 +42,8 @@ class Talk(
     /** The conversation to continue (read at each request) */
     val conversationId: () -> String,
     val turnDetection: Boolean,
+    /** The conversation tuning's values (the defaults when not given) */
+    val tuning: TalkTuning = TalkTuning(),
   )
 
   interface Handlers {
@@ -68,10 +75,13 @@ class Talk(
     var ended = false
     var playing = false
     var failed = false
+    /** The agent wants the conversation to go on after this answer */
+    var continues = false
     val read = ReplyReader()
     val timers = ArrayList<Runnable>()
   }
 
+  private val tune = options.tuning
   private val history = AudioHistory(HISTORY_MS)
   private var over = false
   private var run: Run? = null
@@ -114,7 +124,7 @@ class Talk(
         val r = run
         if (ev.optInt("turn") == (turn and 0xff) && r != null && r.open && flags and FLAG_LISTENING != 0) endRequest()
       }
-      "interrupt" -> if (run?.playing == true) interrupt(ev.optInt("ago_ms") + REPLAY_EXTRA_MS)
+      "interrupt" -> if (run?.playing == true) interrupt(ev.optInt("ago_ms") + tune.replayLeadMs)
       // the person went on talking to Kattio on another device (started there on purpose)
       "elsewhere" -> finish(End.ELSEWHERE)
     }
@@ -167,6 +177,8 @@ class Talk(
   private fun maybeNext(r: Run) {
     if (over || r !== run || !r.ended || r.playing) return
     if (r.failed) return finish(End.ERROR)
+    // the agent decides whether the conversation goes on (its end decision, not words heard here)
+    if (!r.continues) return finish(End.DISMISSED)
     listen(0)
   }
 
@@ -208,11 +220,11 @@ class Talk(
         r.heard = true
         val text = data.optJSONObject("stt_output")?.optString("text").orEmpty().trim()
         handlers.onHeard(text)
-        if (text.isNotEmpty() && isGoodbye(text)) return finish(End.DISMISSED)
         handlers.onState(State.THINKING)
       }
       "intent-progress" ->
         if (data.optBoolean("tts_start_streaming") && r.streamable) r.ttsUrl?.let { play(r, it) }
+      "intent-end" -> r.continues = data.optJSONObject("intent_output")?.optBoolean("continue_conversation") == true
       "tts-end" -> data.optJSONObject("tts_output")?.optString("url")?.ifEmpty { null }?.let { play(r, it) }
       "error" -> {
         endRequest()
@@ -239,12 +251,12 @@ class Talk(
     val r = Run(if (replayMs > 0) history.last(replayMs) else null)
     r.replay?.let { r.pending.add(it) }
     run = r
-    speechMs = if (replayMs > 0) SPEECH_MS.toDouble() else 0.0
+    speechMs = if (replayMs > 0) tune.speechMs.toDouble() else 0.0
     setFlags((flags and FLAG_SPEAKING) or FLAG_LISTENING)
     handlers.onTurn()
     handlers.onState(State.LISTENING)
     val quiet = Runnable {
-      if (r === run && r.open && speechMs < SPEECH_MS) {
+      if (r === run && r.open && speechMs < tune.speechMs) {
         dropRun(r)
         handlers.onHeard("")
         finish(End.QUIET)
@@ -253,8 +265,8 @@ class Talk(
     val tooLong = Runnable { if (r === run) endRequest() }
     r.timers += quiet
     r.timers += tooLong
-    handler.postDelayed(quiet, QUIET_MS)
-    handler.postDelayed(tooLong, MAX_REQUEST_MS)
+    handler.postDelayed(quiet, tune.quietEndMs)
+    handler.postDelayed(tooLong, tune.maxRequestMs)
     val input = JSONObject().put("sample_rate", RATE)
     if (turnsOn) input.put("no_vad", true)
     val msg = JSONObject()
@@ -289,7 +301,7 @@ class Talk(
     if (r != null && r.open) {
       val rms = rms(pcm)
       val ms = pcm.size / 2 * 1000.0 / RATE
-      speechMs = if (rms >= SPEECH_RMS) speechMs + ms else max(0.0, speechMs - 5)
+      speechMs = if (rms >= tune.speechRms) speechMs + ms else max(0.0, speechMs - 5)
     }
     toTurns(pcm)
     if (r != null && r.open) {
@@ -326,25 +338,9 @@ class Talk(
 
   companion object {
     const val RATE = 16000
-    private const val QUIET_MS = 8000L
-    private const val MAX_REQUEST_MS = 30000L
     private const val HISTORY_MS = 8000
-    private const val SPEECH_RMS = 0.02
-    private const val SPEECH_MS = 250
-    private const val REPLAY_EXTRA_MS = 400
     private const val FLAG_LISTENING = 4
     private const val FLAG_SPEAKING = 8
-
-    /** Ends the conversation right away, without an answer (as on the boxes and the panel) */
-    private val GOODBYES = listOf(
-      "stop talking", "shut up", "bye bye", "go back to sleep",
-      "hold mund", "hold op med at snakke", "farvel", "gå i seng",
-    )
-
-    fun isGoodbye(text: String): Boolean {
-      val t = " " + text.lowercase().replace(Regex("[-,.!?]"), " ").replace(Regex("\\s+"), " ").trim() + " "
-      return GOODBYES.any { t.contains(" $it ") }
-    }
 
     fun rms(pcm: ByteArray): Double {
       var sum = 0.0
@@ -354,6 +350,44 @@ class Talk(
         sum += s * s
       }
       return sqrt(sum / max(1, n)) / 32768.0
+    }
+  }
+}
+
+/**
+ * The conversation tuning's keys a spoken conversation uses (docs/contracts/tuning.md); the defaults are today's
+ * values, used for any key the tuning does not give
+ */
+data class TalkTuning(
+  /** turn.listen.quiet_end_s: no speech this long after listening starts: the conversation is over */
+  val quietEndMs: Long = 8000L,
+  /** turn.listen.speech_rms: loudness (RMS, 0..1) that counts as speech */
+  val speechRms: Double = 0.02,
+  /** turn.listen.speech_ms: that long above it is speech */
+  val speechMs: Int = 250,
+  /** turn.end.max_turn_s: the longest request */
+  val maxRequestMs: Long = 30000L,
+  /** interrupt.replay_lead_ms: a replay starts this much before the interruption */
+  val replayLeadMs: Int = 400,
+) {
+  companion object {
+    /** The panel config's tuning values ({"turn.listen.quiet_end_s": 8, ...}); anything missing or odd: default */
+    fun from(values: Map<String, Any?>?): TalkTuning {
+      val d = TalkTuning()
+      fun num(key: String): Double? = (values?.get(key) as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0 }
+      return TalkTuning(
+        quietEndMs = num("turn.listen.quiet_end_s")?.let { (it * 1000).toLong() } ?: d.quietEndMs,
+        speechRms = num("turn.listen.speech_rms") ?: d.speechRms,
+        speechMs = num("turn.listen.speech_ms")?.toInt() ?: d.speechMs,
+        maxRequestMs = num("turn.end.max_turn_s")?.let { (it * 1000).toLong() } ?: d.maxRequestMs,
+        replayLeadMs = num("interrupt.replay_lead_ms")?.toInt() ?: d.replayLeadMs,
+      )
+    }
+
+    /** The same from the panel config's JSON ({"hash": ..., "values": {...}}) */
+    fun from(config: JSONObject?): TalkTuning {
+      val values = config?.optJSONObject("values") ?: return TalkTuning()
+      return from(values.keys().asSequence().associateWith { values.opt(it) })
     }
   }
 }

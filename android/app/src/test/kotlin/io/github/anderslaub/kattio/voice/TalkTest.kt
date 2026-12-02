@@ -2,18 +2,28 @@ package io.github.anderslaub.kattio.voice
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TalkTest {
   @Test
-  fun goodbyes() {
-    assertTrue(Talk.isGoodbye("Bye bye!"))
-    assertTrue(Talk.isGoodbye("okay, stop talking."))
-    assertTrue(Talk.isGoodbye("Farvel"))
-    assertFalse(Talk.isGoodbye("goodbye yellow brick road"))
-    assertFalse(Talk.isGoodbye("stop talking about the weather".replace("talking", "walking")))
+  fun tuningFromThePanelConfig() {
+    val t = TalkTuning.from(
+      mapOf(
+        "turn.listen.quiet_end_s" to 12,
+        "turn.listen.speech_rms" to 0.03,
+        "turn.listen.speech_ms" to 300,
+        "turn.end.max_turn_s" to 20.5,
+        "interrupt.replay_lead_ms" to 600,
+      ),
+    )
+    assertEquals(TalkTuning(12000L, 0.03, 300, 20500L, 600), t)
+    // missing or odd values: today's defaults
+    assertEquals(TalkTuning(), TalkTuning.from(null as Map<String, Any?>?))
+    val odd = TalkTuning.from(mapOf("turn.listen.quiet_end_s" to "8", "turn.listen.speech_ms" to -1))
+    assertEquals(8000L, odd.quietEndMs)
+    assertEquals(250, odd.speechMs)
+    assertEquals(0.02, odd.speechRms, 1e-9)
   }
 
   @Test

@@ -15,8 +15,10 @@ The websocket command `kattio/voice/stream` (a subscription; one per conversatio
                          {"type": "elsewhere"}: the person is talking to the assistant on another device now (they
                              started a conversation there on purpose): end this one quietly
     ending the subscription ends the conversation.
-The service is also told who the conversation is with (the Home Assistant user's name, "KTU2"), so it keeps one
-conversation per person: a box that overhears the wake word while you talk to the page stays out of it.
+The service is also told who the conversation is with ("KTU2": the Home Assistant user's id, a tab and the user's
+name; the id tells two people with the same name, or a renamed user, apart, and the name links the user to a voice), so it keeps one conversation per person: a box
+that overhears the wake word while you talk to the page stays out of it. The service may be given as a name, an
+IPv4 address or an IPv6 address ("[::1]:10330", or "fd00::5" without a port).
 Errors: "not_configured" when no turn detection service is set (the page then uses the pipeline's own end-of-speech
 detection), "unauthorized" for someone who may not use the page.
 """
@@ -71,13 +73,22 @@ class VoiceConfig:
 
 
 def parse_server(server: str | None) -> VoiceConfig:
-    """ "host" or "host:port" """
+    """ "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address"""
     server = (server or "").strip()
     if not server:
         return VoiceConfig()
+    if server.startswith("["):
+        host, _, rest = server[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+        if port.isdigit() and 0 < int(port) < 65536:
+            return VoiceConfig(host, int(port))
+        return VoiceConfig(host)
+    if server.count(":") > 1:
+        # a bare IPv6 address: no port can be told from it
+        return VoiceConfig(server)
     host, _, port = server.rpartition(":")
     if host and port.isdigit() and 0 < int(port) < 65536:
-        return VoiceConfig(host.strip("[]"), int(port))
+        return VoiceConfig(host, int(port))
     return VoiceConfig(server)
 
 
@@ -119,16 +130,18 @@ class Relay:
         self.unregister: Any = None
         self.keepalive: asyncio.TimerHandle | None = None
         user = connection.user
-        self.user_name = (user.name or "").strip() if user is not None else ""
+        self.user_id = user.id if user is not None else ""
+        self.user_name = (user.name or "") if user is not None else ""
         self.user_sent = 0.0
 
     async def open(self, config: VoiceConfig) -> None:
         loop = self.hass.loop
-        infos = await loop.getaddrinfo(config.host, config.port, family=socket.AF_INET, type=socket.SOCK_DGRAM)
+        infos = await loop.getaddrinfo(config.host, config.port, family=socket.AF_UNSPEC, type=socket.SOCK_DGRAM)
         if not infos:
             raise OSError(f"{config.host} not found")
+        family, _type, _proto, _name, addr = infos[0]
         self.transport, _ = await loop.create_datagram_endpoint(
-            lambda: _Receiver(self), remote_addr=infos[0][4], family=socket.AF_INET
+            lambda: _Receiver(self), remote_addr=(addr[0], addr[1]), family=family
         )
         self._schedule()
 
@@ -142,10 +155,11 @@ class Relay:
         self.seq = (self.seq + 1) & 0xFFFFFFFF
         self.transport.sendto(header + audio)
         self.last_send = time.monotonic()
-        if self.user_name and self.last_send - self.user_sent >= USER_EVERY_S:
+        if self.user_id and self.last_send - self.user_sent >= USER_EVERY_S:
             self.user_sent = self.last_send
-            name = self.user_name.encode()[:64]
-            self.transport.sendto(b"KTU2" + struct.pack("<I", self.session) + name)
+            # "<user id>\t<name>": the id tells people apart, the name links the page user to a voice name
+            who = (self.user_id + ("\t" + self.user_name.replace("\t", " ") if self.user_name else "")).encode()[:128]
+            self.transport.sendto(b"KTU2" + struct.pack("<I", self.session) + who)
 
     @callback
     def from_page(self, _hass: HomeAssistant, _connection: websocket_api.ActiveConnection, data: bytes) -> None:

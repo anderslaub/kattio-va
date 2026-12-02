@@ -1,6 +1,9 @@
 #include "turn_stream.h"
 
 #include "esphome/components/network/util.h"
+#ifdef USE_API
+#include "esphome/components/api/api_server.h"
+#endif
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -162,12 +165,24 @@ void TurnStream::send_(uint8_t extra_flags, const uint8_t *audio, size_t len) {
 void TurnStream::wake_word_heard() {
   this->wake_at_ = millis();
   this->wake_pending_ = true;
+  if (!this->streaming_ && !this->offline_session_) {
+    // the conversation that starts next gets this id: the wake word's trace event names it already
+    this->session_ = random_uint32();
+    this->turn_ = 0;
+    this->session_reserved_ = true;
+  }
+}
+
+void TurnStream::new_session_id_() {
+  if (!this->session_reserved_)
+    this->session_ = random_uint32();
+  this->session_reserved_ = false;
+  this->turn_ = 0;
 }
 
 void TurnStream::start_session_() {
-  this->session_ = random_uint32();
+  this->new_session_id_();
   this->seq_ = 0;
-  this->turn_ = 0;
   this->sent_bytes_ = 0;
   // a wake word just now started this conversation (not a tap, not a follow-up)
   bool wake = this->wake_pending_ && millis() - this->wake_at_ < 5000;
@@ -203,13 +218,24 @@ void TurnStream::send_preroll_() {
 
 void TurnStream::listen() {
   if (this->addr_ == 0) {
-    // no address: Home Assistant's own end-of-speech detection decides
+    // no address: Home Assistant's own end-of-speech detection decides. The conversation and its turns are still
+    // counted, for the trace.
     if (!this->wanted_server_().empty())
       ESP_LOGW(TAG, "No address for %s yet; turn detection is off for this turn", this->wanted_server_().c_str());
+    if (!this->streaming_) {
+      if (!this->offline_session_) {
+        this->new_session_id_();
+        this->offline_session_ = true;
+        this->wake_pending_ = false;
+      }
+      this->turn_ = this->turn_ + 1;
+    }
     return;
   }
-  if (!this->streaming_)
+  if (!this->streaming_) {
+    this->offline_session_ = false;
     this->start_session_();
+  }
   this->turn_ = this->turn_ + 1;
   this->flags_ = this->flags_ | FLAG_LISTENING;
   this->idle_since_ = 0;
@@ -225,6 +251,59 @@ void TurnStream::listen_done() {
     this->send_(0, nullptr, 0);
 }
 
+void TurnStream::resume_listening() {
+  if (!this->streaming_ || (this->flags_ & FLAG_LISTENING))
+    return;
+  this->flags_ = this->flags_ | FLAG_LISTENING;
+  this->idle_since_ = 0;
+  this->send_(0, nullptr, 0);
+  ESP_LOGD(TAG, "Turn %u of %08" PRIx32 " goes on", (unsigned) this->turn_, (uint32_t) this->session_);
+}
+
+std::string TurnStream::session_hex() const {
+  if (this->session_ == 0)
+    return "";
+  char buf[9];
+  snprintf(buf, sizeof(buf), "%08" PRIx32, (uint32_t) this->session_);
+  return buf;
+}
+
+void TurnStream::trace(const char *type, std::initializer_list<TraceField> fields, bool ids) {
+  ESP_LOGD(TAG, "trace %s (%s turn %u)", type, this->session_hex().c_str(), (unsigned) this->turn_);
+#if defined(USE_API) && defined(USE_API_HOMEASSISTANT_SERVICES)
+  auto *server = api::global_api_server;
+  if (server == nullptr || !server->is_connected())
+    return;
+  const std::string session = ids ? this->session_hex() : std::string();
+  const std::string turn = to_string((unsigned) this->turn_);
+  // text goes as data (never parsed); numbers and bools as data_template, which Home Assistant renders into
+  // numbers and bools
+  uint8_t n_data = 2 + (session.empty() ? 0 : 1);  // type, tuning, box_session
+  uint8_t n_template = ids ? 1 : 0;                // turn
+  for (const auto &f : fields)
+    (f.number ? n_template : n_data)++;
+  api::HomeassistantActionRequest req;
+  req.service = StringRef("esphome.conversation_trace");
+  req.is_event = true;
+  req.data.init(n_data);
+  req.data_template.init(n_template);
+  auto add = [](FixedVector<api::HomeassistantServiceMap> &to, const char *key, const std::string &value) {
+    auto &kv = to.emplace_back();
+    kv.key = StringRef(key);
+    kv.value = StringRef(value);
+  };
+  add(req.data, "type", std::string(type));
+  add(req.data, "tuning", this->trace_tuning_);
+  if (!session.empty())
+    add(req.data, "box_session", session);
+  if (ids)
+    add(req.data_template, "turn", turn);
+  for (const auto &f : fields)
+    add(f.number ? req.data_template : req.data, f.key, f.value);
+  server->send_homeassistant_action(req);
+#endif
+}
+
 void TurnStream::set_speaking(bool speaking) {
   uint8_t before = this->flags_;
   this->flags_ = speaking ? (before | FLAG_SPEAKING) : (before & ~FLAG_SPEAKING);
@@ -238,6 +317,7 @@ void TurnStream::stop() {
   // the cat may still be talking when the conversation ends: keep that, or the next conversation starts without
   // it and wygate never listens for an interruption (it only does while the cat speaks)
   this->flags_ = this->flags_ & FLAG_SPEAKING;
+  this->offline_session_ = false;
   if (!this->streaming_)
     return;
   this->send_(FLAG_STOP, nullptr, 0);
@@ -326,6 +406,16 @@ void TurnStream::loop() {
                  (unsigned) ago);
         this->interrupt_trigger_.trigger(ago);
       }
+      continue;
+    }
+    if (event == 18) {
+      // u16 after the event: ms since the end of turn. Only for the current turn after its end: while it
+      // listens again (the second copy, or a later turn) there is nothing to continue
+      uint32_t after = n >= 12 ? (uint32_t) (buf[10] | (buf[11] << 8)) : 0;
+      if (turn != this->turn_ || (this->flags_ & FLAG_LISTENING))
+        continue;
+      ESP_LOGI(TAG, "Turn %u goes on: the speaker continued %u ms after its end", (unsigned) turn, (unsigned) after);
+      this->continuation_trigger_.trigger(after);
       continue;
     }
     if (turn != this->turn_ || !(this->flags_ & FLAG_LISTENING))

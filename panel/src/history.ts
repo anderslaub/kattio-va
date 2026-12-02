@@ -16,7 +16,8 @@ export interface ConversationSummary {
 }
 
 export interface StoredConversation extends ConversationSummary {
-  messages: { role: string; text: string }[];
+  /** Each with its id (older ones get theirs from Home Assistant) */
+  messages: { id?: string; role: string; text: string }[];
 }
 
 export async function listConversations(hass: Hass, everyone = false): Promise<ConversationSummary[]> {
@@ -29,10 +30,14 @@ export function getConversation(hass: Hass, id?: string | null): Promise<StoredC
   return hass.callWS<StoredConversation | null>({ type: "kattio/history/get", conversation_id: id ?? null });
 }
 
+/**
+ * Keep the conversation: merged in Home Assistant by message id (a message it added meanwhile, such as Kattio
+ * speaking up by itself, stays)
+ */
 export function saveConversation(
   hass: Hass,
   id: string,
-  messages: { role: string; text: string }[],
+  messages: { id: string; role: string; text: string }[],
 ): Promise<unknown> {
   return hass.callWS({ type: "kattio/history/save", conversation_id: id, messages });
 }
@@ -67,4 +72,11 @@ export function newConversationId(): string {
   crypto.getRandomValues(random);
   const hex = [...random].map((b) => b.toString(16).padStart(2, "0")).join("");
   return `kattio-${Date.now().toString(36)}-${hex}`;
+}
+
+/** A message's id, made by the page (the history merges by it) */
+export function newMessageId(): string {
+  const random = new Uint8Array(6);
+  crypto.getRandomValues(random);
+  return `p-${[...random].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }

@@ -33,7 +33,17 @@ async def test_setup_adds_the_panel(hass: HomeAssistant) -> None:
     assert custom["name"] == "kattio-panel"
     assert custom["module_url"].startswith("/kattio_static/kattio-panel.js?v=")
     assert not custom["module_url"].endswith("v=0")  # the built page is there
-    assert _config(panel) == {"title": "Kattio", "pipeline": None, "users": [], "turn_detection": False}
+    config = _config(panel)
+    assert {k: config[k] for k in ("title", "pipeline", "users", "turn_detection")} == {
+        "title": "Kattio", "pipeline": None, "users": [], "turn_detection": False
+    }
+    # the conversation tuning's values for the page and the app (the defaults: no file), and the history's cap
+    assert config["tuning"]["values"] == {
+        "turn.listen.quiet_end_s": 8, "turn.listen.speech_rms": 0.02, "turn.listen.speech_ms": 250,
+        "turn.end.max_turn_s": 30, "interrupt.replay_lead_ms": 400,
+    }
+    assert len(config["tuning"]["hash"]) == 8
+    assert config["max_messages"] == 200
     assert not panel.require_admin
     assert entry.title == "Kattio"
 
@@ -48,6 +58,8 @@ async def test_options_change_the_panel(hass: HomeAssistant) -> None:
     entry = await _add(hass)
     user = await hass.auth.async_create_user("Kid")
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.MENU and result["menu_options"] == ["settings", "tuning"]
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"next_step_id": "settings"})
     labels = {o["label"] for o in result["data_schema"].schema["users"].config["options"]}
     assert "Kid" in labels
     result = await hass.config_entries.options.async_configure(
@@ -59,10 +71,21 @@ async def test_options_change_the_panel(hass: HomeAssistant) -> None:
     panel = hass.data[DATA_PANELS][PANEL_URL_PATH]
     assert panel.sidebar_title == "Assistant"
     assert not panel.require_admin
-    assert _config(panel) == {"title": "Assistant", "pipeline": "abc123", "users": [user.id], "turn_detection": False}
+    config = _config(panel)
+    assert {k: config[k] for k in ("title", "pipeline", "users", "turn_detection")} == {
+        "title": "Assistant", "pipeline": "abc123", "users": [user.id], "turn_detection": False
+    }
 
 
 async def test_unload_removes_the_panel(hass: HomeAssistant) -> None:
     entry = await _add(hass)
+    assert hass.services.has_service(DOMAIN, "run_prompt") and hass.services.has_service(DOMAIN, "reload_tuning")
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert PANEL_URL_PATH not in hass.data[DATA_PANELS]
+    # a clean unload (#29): the actions go too
+    assert not hass.services.has_service(DOMAIN, "run_prompt")
+    assert not hass.services.has_service(DOMAIN, "reload_tuning")
+    # ... and come back with the integration
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.services.has_service(DOMAIN, "run_prompt") and PANEL_URL_PATH in hass.data[DATA_PANELS]

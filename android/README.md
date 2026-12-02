@@ -23,7 +23,7 @@ Companion apps do), and so does the car screen. That makes one login for both.
 
 **Make it the assistant:** Settings › Apps › Default apps › Digital assistant app › Kattio. (The menu names vary a
 little between phone makers.) Then the gesture opens Kattio and it starts listening. A conversation ends as on the
-page: after 8 quiet seconds, on a goodbye, or on a tap. It stays on screen, and you can continue it by text or by
+page: when the assistant ends it, after a quiet spell (8 s by default, from the conversation tuning), or on a tap. It stays on screen, and you can continue it by text or by
 the microphone button.
 
 **Notifications open the app:** Kattio's notifications come through the Companion app. Once you have used the

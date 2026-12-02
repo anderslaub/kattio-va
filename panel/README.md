@@ -11,8 +11,10 @@ Requests go through an Assist pipeline (the same way the voice satellites go). A
 conversation step, and the answer is text only.
 
 **Talking.** The microphone button starts a spoken conversation, as the wake word does on a box: Kattio listens, the
-answer is shown and spoken, and Kattio listens again, until nobody says anything for 8 seconds, someone says goodbye
-("bye bye", "stop talking", "farvel", ... as on the box), or the button is tapped again. Each request is the full
+answer is shown and spoken, and Kattio listens again for as long as the assistant wants the conversation to go on
+(Home Assistant's continue_conversation: the assistant decides what you meant, no list of words), until nobody says
+anything for a while (`turn.listen.quiet_end_s` in the conversation tuning, 8 s by default), or the button is tapped
+again. Each request is the full
 pipeline (speech-to-text, conversation, text-to-speech). The microphone stays open for the whole conversation; its
 audio goes over the page's own connection to Home Assistant. Tap the face while Kattio talks to stop it and talk.
 The screen stays on during a conversation (a phone turns the microphone off for a page out of sight; that ends the

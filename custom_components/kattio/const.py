@@ -10,6 +10,11 @@ CONF_PIPELINE: Final = "pipeline"
 CONF_USERS: Final = "users"
 CONF_TURN_SERVER: Final = "turn_server"
 CONF_OWNER: Final = "owner"
+# the turn and speech service's HTTP API (tuning, trace) and the agent service's (tuning, trace), by service type
+CONF_TURN_SERVICE_URL: Final = "turn_service_url"
+CONF_TURN_SERVICE_TOKEN: Final = "turn_service_token"
+CONF_AGENT_SERVICE_URL: Final = "agent_service_url"
+CONF_AGENT_SERVICE_TOKEN: Final = "agent_service_token"
 
 DEFAULT_OPTIONS: Final = {
     CONF_TITLE: "Kattio",
@@ -22,7 +27,16 @@ DEFAULT_OPTIONS: Final = {
     CONF_TURN_SERVER: "",
     # the person (person.*) who gets what has no clear receiver: heartbeats, wake-ups nobody can be tied to
     CONF_OWNER: "",
+    # the turn and speech service's HTTP API ("http://host:port"); empty: tuning and trace are not exchanged with it
+    CONF_TURN_SERVICE_URL: "",
+    CONF_TURN_SERVICE_TOKEN: "",
+    # the conversation agent service's HTTP API (its /v1/tuning and /v1/trace); empty: not exchanged
+    CONF_AGENT_SERVICE_URL: "",
+    CONF_AGENT_SERVICE_TOKEN: "",
 }
+
+# Messages kept per conversation: the same cap for the history, the page and the apps
+MAX_MESSAGES: Final = 200
 
 # The turn detection service's port when none is given
 DEFAULT_TURN_PORT: Final = 10330

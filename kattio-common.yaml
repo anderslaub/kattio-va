@@ -3,7 +3,12 @@
 #
 #  * The face is drawn procedurally (anti-aliased vector shapes, no bitmaps) by the local
 #    `kattio_face` component and reacts to the voice assistant state.
-#  * On-device wake word "Hey Kattio" (microWakeWord) + "Stop" while the cat talks (quiet, keeps listening).
+#  * On-device wake word "Hey Kattio" (microWakeWord) + "Stop" while the cat talks (ducks its voice and listens;
+#    the decision model says what was meant: conversation_control).
+#  * Every conversation is multi-turn: it listens after each answer until the person ends it (the decision model's
+#    end verdict), says nothing, or taps the screen. No word lists: intent decides, never single words.
+#  * Conversation timings come from the central tuning (set_tuning, kept in flash); the box reports trace events
+#    (esphome.conversation_trace). See docs/platform-roadmap.md and docs/contracts/.
 #  * Voice enhancer between the media player and the speaker: EQ for the tiny speaker,
 #    loudness boost with limiter, and lip-sync level metering.
 #
@@ -22,6 +27,9 @@ substitutions:
   # Turn detection service ("host" or "host:port", UDP, default port 10330): the default for the "Turn detection
   # server" setting in HA. Empty: none until it is set there (no reflash needed).
   turn_server: ""
+  # How long the word "Stop" takes before the wake word model fires (ms): a "Stop" request starts with the word
+  # itself (plus interrupt.replay_lead_ms)
+  stop_word_ms: "600"
   # Petting: the cat snaps (growl + claw marks) at 1 in this many pets; 0 = never. Also adjustable in HA.
   snap_one_in: "4"
 
@@ -37,6 +45,8 @@ esphome:
           // Full duplex: the turn detection keeps the microphone on for the whole conversation, so it hears
           // interruptions while the cat thinks and speaks (half duplex: the speaker needs the shared bus)
           id(turns).set_hold_microphone(id(full_duplex));
+          id(turns).set_trace_tuning(id(tuning_hash));
+      - script.execute: apply_tuning
   project:
     name: kattio.cat-box
     version: "1.0.0"
@@ -79,27 +89,93 @@ api:
             api.connected:
         then:
           - lambda: id(face).set_connected(false);
+  # Trace events (esphome.conversation_trace, see turn_stream's trace()) are sent as Home Assistant events
+  homeassistant_services: true
   actions:
-    # Called by the Pi Agent integration while pi works on a task in the background (and when it is done):
-    # the cat shows the "working" face instead of waiting for an answer
+    # Conversation control (docs/platform-roadmap.md I7), called by the voice layer (the Pi Agent integration today)
+    # for this box. command:
+    #   stop_speaking    stop the voice now (the conversation goes on: it listens after the answer)
+    #   resume_speaking  un-duck: "Stop" or speech while it talked meant nothing for it
+    #   listen           be quiet and listen once more in the same conversation, without an answer
+    #   end              the person ended the conversation: the reply plays, then no more listening
+    #   dismiss          it was background noise: end the conversation without a word
+    #   working          the assistant works on in the background: "working" face, listen again after its result
+    #   ready            nothing to wait for any more (the background work is done, the assistant has started up)
+    - action: conversation_control
+      variables:
+        command: string
+      then:
+        - lambda: |-
+            ESP_LOGI("kattio", "Conversation control: %s", command.c_str());
+            if (command == "stop_speaking") id(ctl_stop_speaking).execute();
+            else if (command == "resume_speaking") id(unduck_voice).execute(std::string("resume_speaking"));
+            else if (command == "listen") id(ctl_listen).execute();
+            else if (command == "end") id(ctl_end).execute();
+            else if (command == "dismiss") id(ctl_dismiss).execute();
+            else if (command == "working") id(ctl_working).execute(true);
+            else if (command == "ready") {
+              id(ctl_working).execute(false);
+              id(ctl_loading).execute(false);
+            } else ESP_LOGW("kattio", "Unknown conversation control command: %s", command.c_str());
+    # Conversation tuning (docs/contracts/tuning.md, I2): the Kattio integration sends every key the box owns, on
+    # change and when the box connects. The value is a number; "" (or "default") puts the key back to its
+    # default. Key "hash" names the tuning in effect (it goes into every trace event). Kept in flash.
+    - action: set_tuning
+      variables:
+        key: string
+        value: string
+      then:
+        - lambda: |-
+            if (key == "hash") {
+              id(tuning_hash) = value;
+              id(turns).set_trace_tuning(value);
+              ESP_LOGI("kattio", "Tuning %s", value.c_str());
+              return;
+            }
+            struct Key {
+              const char *name;
+              float *var;
+              float def, lo, hi;
+            };
+            // defaults: docs/contracts/tuning.md (the globals' initial values are the same)
+            const Key keys[] = {
+                {"turn.ha_end_guard_s", &id(tune_ha_end_guard_s), 5, 0.5, 60},
+                {"interrupt.replay_lead_ms", &id(tune_replay_lead_ms), 400, 0, 3000},
+                {"interrupt.replay_window_ms", &id(tune_replay_window_ms), 4000, 0, 8000},
+                {"interrupt.duck_level", &id(tune_duck_level), 0.2, 0, 1},
+                {"conversation.resume_after_notice_s", &id(tune_resume_after_notice_s), 600, 0, 86400},
+                {"conversation.stream_idle_s", &id(tune_stream_idle_s), 180, 10, 3600},
+                {"conversation.after_answer_wait_s", &id(tune_after_answer_wait_s), 0.6, 0, 10},
+                {"conversation.after_answer_pause_ms", &id(tune_after_answer_pause_ms), 400, 0, 5000},
+            };
+            for (const auto &k : keys) {
+              if (key != k.name) continue;
+              float v = k.def;
+              if (!value.empty() && value != "default") {
+                char *end = nullptr;
+                v = strtof(value.c_str(), &end);
+                if (end == value.c_str() || !std::isfinite(v) || v < k.lo || v > k.hi) {
+                  ESP_LOGW("kattio", "Tuning %s: %s is not a number from %g to %g; kept %g", k.name, value.c_str(),
+                           k.lo, k.hi, *k.var);
+                  return;
+                }
+              }
+              if (v != *k.var) ESP_LOGI("kattio", "Tuning %s = %g", k.name, v);
+              *k.var = v;
+              return;
+            }
+            ESP_LOGD("kattio", "Tuning %s: not a key of the box, ignored", key.c_str());
+        - script.execute: apply_tuning
+    # The Pi Agent integration's names for the same, until iteration 2 (docs/platform-roadmap.md §5):
+    # pi_agent_working(working) = working / ready, pi_agent_end = end, pi_agent_dismiss = dismiss,
+    # pi_agent_listen = listen
     - action: pi_agent_working
       variables:
         working: bool
       then:
-        - lambda: |-
-            ESP_LOGI("kattio", "pi is %s", working ? "working" : "done");
-            if (working) {
-              id(pi_working) = true;
-              id(pi_working_since) = millis();
-            } else if (id(pi_working)) {
-              id(pi_working) = false;
-              // In chat mode, listen again after the result has been announced
-              if (id(chat_mode)) {
-                id(resume_after_announce) = true;
-                id(resume_since) = millis();
-              }
-            }
-        - script.execute: show_working
+        - script.execute:
+            id: ctl_working
+            working: !lambda return working;
     # Called by the Pi Agent integration while the assistant starts up (llama.cpp loading the model, the
     # bridge's warm-up) and once more when it is ready: the cat shows the "loading" face meanwhile. The
     # integration repeats loading = true every few seconds; without a refresh for a minute it ends by itself.
@@ -107,39 +183,18 @@ api:
       variables:
         loading: bool
       then:
-        - lambda: |-
-            if (loading != id(pi_loading)) ESP_LOGI("kattio", "assistant %s", loading ? "loading" : "ready");
-            id(pi_loading) = loading;
-            id(pi_loading_refreshed) = millis();
-        - script.execute: show_working
-    # Called by the Pi Agent integration's noise filter: what was heard after the wake word (and after the cat's
-    # remark about it) was the TV or the radio, not someone talking to the cat. End the conversation without a
-    # word, also in chat mode.
+        - script.execute:
+            id: ctl_loading
+            loading: !lambda return loading;
     - action: pi_agent_dismiss
       then:
-        - lambda: |-
-            ESP_LOGI("kattio", "Background noise: ending the conversation quietly");
-            id(listen_quietly) = false;
-            id(multi_turn) = false;
-            id(chat_mode) = false;
-            id(face).set_mood(kattio::MOOD_BORED);
-    # Called by the Pi Agent integration when the person ended the conversation ("thanks, that's all", "go back
-    # to sleep", said any way: the bridge's end check asks Jev): the reply plays, then no more listening.
+        - script.execute: ctl_dismiss
     - action: pi_agent_end
       then:
-        - lambda: |-
-            ESP_LOGI("kattio", "The person ended the conversation: no more listening after the reply");
-            id(listen_quietly) = false;
-            id(multi_turn) = false;
-            id(chat_mode) = false;
-    # Called by the Pi Agent integration when the cat heard background noise and chose to say nothing: no answer
-    # is played, but it listens once more (same conversation) for someone it knows. The integration screens
-    # what it hears then; nothing, or the TV again, and the conversation ends.
+        - script.execute: ctl_end
     - action: pi_agent_listen
       then:
-        - lambda: |-
-            ESP_LOGI("kattio", "Background noise: listening quietly for a moment");
-            id(listen_quietly) = true;
+        - script.execute: ctl_listen
 
 ota:
   - platform: esphome
@@ -259,6 +314,7 @@ media_player:
         file: sounds/purr.flac  # tools/make_purr.py
     on_announcement:
       - turn_stream.speaking:
+      - lambda: id(turns).trace("box.speak", {{"state", "start", false}});
       # Half duplex (mic and speaker take turns on the I2S bus): release the mic before playing.
       # Full duplex: keep listening, and listen for "Stop" while the cat talks.
       - if:
@@ -293,6 +349,11 @@ media_player:
                   id(face).set_mood(kattio::MOOD_SPEAK);
     on_idle:
       - turn_stream.not_speaking:
+      - lambda: id(turns).trace("box.speak", {{"state", "end", false}});
+      # whatever was ducked has ended: the next sound plays at the set volume
+      - script.execute:
+          id: unduck_voice
+          why: ended
       - if:
           condition:
             not:
@@ -302,14 +363,16 @@ media_player:
             # blink between an answer and the next turn
             - lambda: |-
                 if (id(face).get_mood() == kattio::MOOD_SPEAK)
-                  id(face).set_mood(id(chat_mode) && !id(pi_working) ? kattio::MOOD_LISTEN : kattio::MOOD_IDLE);
+                  id(face).set_mood(id(conversation_open) && !id(pi_working) ? kattio::MOOD_LISTEN : kattio::MOOD_IDLE);
             - script.execute: show_working
-            # A background task's result was just announced in chat mode: carry on with the conversation
+            # A background task's result was just announced in a conversation that waited for it: carry on with it
+            # (conversation.resume_after_notice_s)
             - if:
                 condition:
                   lambda: |-
-                    bool resume = id(resume_after_announce) && id(chat_mode) && !id(pi_working) && !id(mute).state &&
-                                  millis() - id(resume_since) < 10 * 60 * 1000;
+                    bool resume = id(resume_after_announce) && id(conversation_open) && !id(pi_working) &&
+                                  !id(mute).state &&
+                                  millis() - id(resume_since) < (uint32_t) (id(tune_resume_after_notice_s) * 1000);
                     id(resume_after_announce) = false;
                     return resume;
                 then:
@@ -354,6 +417,9 @@ micro_wake_word:
                       voice_assistant.is_running:
                     then:
                       - lambda: 'ESP_LOGI("kattio", "\"%s\" while talking: interrupted", wake_word.c_str());'
+                      - script.execute:
+                          id: duck_voice
+                          why: wake_word
                       - script.execute: interrupted
                     else:
                       # an announcement (a background task's result, ...): stop it and start a new conversation
@@ -391,9 +457,9 @@ va_arbiter:
   on_won:
     - lambda: |-
         id(wake_ms) = millis();
-        // Whether to go on listening after each answer is the assistant's choice (Home Assistant's continue
-        // conversation); the "Multi-turn" switch makes every assistant keep listening
-        id(chat_mode) = id(multi_turn_on).state;
+        // Every conversation is multi-turn: it listens after each answer until the person ends it, is silent, or
+        // taps the screen
+        id(conversation_open) = true;
         id(multi_turn) = false;
         id(conv_wake_word) = wake_word;
         id(face).set_mood(kattio::MOOD_WAKE);
@@ -402,11 +468,18 @@ va_arbiter:
         id(va).reset_conversation_id();
     # the turn detection hears the wake word too: who said it (see on_elsewhere)
     - turn_stream.wake_word_heard:
+    - lambda: |-
+        id(turns).trace("box.wake", {{"phrase", wake_word, false}, {"won", "true", true},
+                                     {"score", to_string(id(arbiter).last_score()), true}});
     - voice_assistant.start:
         wake_word: !lambda return wake_word;
   on_lost:
     # Another box is closer: perk the ears and keep listening for the wake word
-    - lambda: id(face).notice();
+    - lambda: |-
+        id(face).notice();
+        // another box has this conversation: no session of this box
+        id(turns).trace("box.wake", {{"phrase", wake_word, false}, {"won", "false", true},
+                                     {"score", to_string(id(arbiter).last_score()), true}}, false);
     - script.execute: start_wake_word
 
 # Turn detection (optional): while the cat listens for a request, a copy of the microphone goes to a turn detection
@@ -420,7 +493,8 @@ turn_stream:
   server: ${turn_server}
   server_text: turn_server
   # The conversation ends it (end_conversation); this is only the safety net. Waiting for an answer (the agent may
-  # think for a while) is neither listening nor speaking, and must not end the session.
+  # think for a while) is neither listening nor speaking, and must not end the session. Tuning:
+  # conversation.stream_idle_s (apply_tuning), this is its default.
   idle_timeout: 3min
   on_end_of_turn:
     - lambda: |-
@@ -430,16 +504,59 @@ turn_stream:
         // words still being replayed after an interruption get through first
         id(va_mic).silence_now();
         id(face).set_mood(kattio::MOOD_THINK);
+        static const char *const REASONS[] = {"?", "complete", "quiet", "too_long"};
+        id(turns).trace("box.end_of_turn", {{"source", "turn_service", false},
+                                            {"reason", reason <= 3 ? REASONS[reason] : to_string(reason), false}});
     - script.execute: turn_end_guard
   # Someone the cat knows talks to it while it speaks (full duplex; the service ignores the cat's own voice, the TV
   # and background talk): stop talking and listen, in the same conversation. Home Assistant gets the words from
   # where the interruption began (va_mic replays them), so the cat answers what was said. The service tells the
   # conversation agent where the answer was cut off.
+  # The voice ducks at once (interrupt.duck_level); what was meant (stop, be quiet, end, or nothing) comes back
+  # from the decision model as conversation_control.
   on_interrupt:
     - lambda: |-
-        id(replay_ms) = speech_ms_ago + 400;  // a little before, so the first word is whole
+        // a little before (interrupt.replay_lead_ms), so the first word is whole
+        id(replay_ms) = speech_ms_ago + (uint32_t) id(tune_replay_lead_ms);
         id(replay_since) = millis();
+    - script.execute:
+        id: duck_voice
+        why: interrupt
     - script.execute: interrupted
+  # The speaker went on soon after the end of turn (turn.continue_window_s): it is the same turn, nothing they said
+  # may be lost. While Home Assistant still has the turn open, it hears again (with what was silenced meanwhile)
+  # and the turn goes on; once it has taken the text, the answer is dropped and a new run takes the words from the
+  # end of turn on (the voice layer sends that request as a continuation of the last one).
+  on_continuation:
+    - lambda: id(turns).trace("box.continuation", {{"after_ms", to_string(after_ms), true}});
+    - if:
+        condition:
+          lambda: return id(turn_muted);
+        then:
+          - script.stop: turn_end_guard
+          - lambda: |-
+              ESP_LOGI("kattio", "The speaker goes on (%u ms after the end of turn): listening on", (unsigned) after_ms);
+              id(turn_muted) = false;
+              id(va_mic).unsilence_and_replay();
+              id(face).set_mood(kattio::MOOD_LISTEN);
+          - turn_stream.resume_listening:
+        else:
+          - if:
+              condition:
+                and:
+                  - voice_assistant.is_running:
+                  - not:
+                      script.is_running: interrupted
+              then:
+                - lambda: |-
+                    ESP_LOGI("kattio", "The speaker goes on (%u ms after the end of turn): taking the words again",
+                             (unsigned) after_ms);
+                    id(replay_ms) = after_ms;  // from the end of turn on
+                    id(replay_since) = millis();
+                - script.execute:
+                    id: duck_voice
+                    why: continuation
+                - script.execute: interrupted
   # One conversation per person: whoever said the wake word is talking to Kattio on another device already (the
   # phone, the other box), and this box only overheard them; or they started one elsewhere on purpose. The cat
   # pricks its ears and stays out of it.
@@ -485,11 +602,19 @@ voice_assistant:
           switch.is_on: turn_detection
         then:
           - turn_stream.listen:
-    # After an interruption: pass on what was said since it began
+    # After an interruption or a continuation: pass on what was said since it began (a request older than
+    # interrupt.replay_window_ms is dropped)
     - lambda: |-
-        if (id(replay_since) != 0 && millis() - id(replay_since) < 4000)
-          id(va_mic).replay(id(replay_ms) + (millis() - id(replay_since)));
+        uint32_t replay = 0;
+        if (id(replay_since) != 0 && millis() - id(replay_since) < (uint32_t) id(tune_replay_window_ms)) {
+          replay = id(replay_ms) + (millis() - id(replay_since));
+          id(va_mic).replay(replay);
+        }
         id(replay_since) = 0;
+        // a run that listens is part of a conversation (also one Home Assistant started: a notice that expects an
+        // answer, start_conversation), so it listens again after the answer
+        id(conversation_open) = true;
+        id(turns).trace("box.listen", {{"replay_ms", to_string(replay), true}});
     - lambda: id(face).set_mood(kattio::MOOD_LISTEN);
     # Follow-up question (multi-turn): listen for "stop" alongside the request
     - if:
@@ -499,46 +624,18 @@ voice_assistant:
           - script.execute: listen_for_stop_only
           - micro_wake_word.start:
   on_stt_vad_end:
-    - lambda: 'if (id(timing_log).state) ESP_LOGI("timing", "+%5u ms  speech ended", (unsigned) (millis() - id(va_t0)));'
+    - lambda: |-
+        if (id(timing_log).state) ESP_LOGI("timing", "+%5u ms  speech ended", (unsigned) (millis() - id(va_t0)));
+        // Home Assistant's own end of speech (not the silence after the turn detection's end of turn)
+        if (!id(turn_muted)) id(turns).trace("box.end_of_turn", {{"source", "ha_vad", false}});
     - script.execute: turn_over
     - lambda: id(face).set_mood(kattio::MOOD_THINK);
     - script.execute: release_mic_for_speaker
   on_stt_end:
     - lambda: 'if (id(timing_log).state) ESP_LOGI("timing", "+%5u ms  transcribed: %s", (unsigned) (millis() - id(va_t0)), x.c_str());'
     - script.execute: release_mic_for_speaker
-    # "...let's talk" switches on chat mode: keep listening after every answer until the person ends it or is silent
-    - lambda: |-
-        std::string t = x;
-        for (auto &ch : t) ch = (char) tolower((unsigned char) ch);
-        // normalise typographic apostrophes
-        size_t pos;
-        while ((pos = t.find("\xE2\x80\x99")) != std::string::npos) t.replace(pos, 3, "'");
-        static const char *const TRIGGERS[] = {"let's talk", "lets talk", "let us talk", "lad os snakke",
-                                               "lad os tale"};
-        for (auto *trig : TRIGGERS) {
-          if (t.find(trig) != std::string::npos) {
-            if (!id(chat_mode)) ESP_LOGI("kattio", "Chat mode on");
-            id(chat_mode) = true;
-          }
-        }
-        // Whether the person wants the conversation to end is not decided here from words: the Pi Agent
-        // integration asks (Jev, the bridge's end check) and calls pi_agent_end. "Stop" while the cat talks is an
-        // interruption (handle_stop_word, turn detection).
-        // Voice volume control, applied right away so the reply already plays at the new level
-        static const char *const LOUDER[] = {"speak louder", "talk louder", "speak up", "louder please",
-                                             "tal højere", "snak højere"};
-        static const char *const SOFTER[] = {"lower your voice", "speak softer", "speak quieter", "talk quieter",
-                                             "speak lower", "tal lavere", "snak lavere"};
-        float step = 0;
-        for (auto *w : LOUDER)
-          if (t.find(w) != std::string::npos) step = 0.15f;
-        for (auto *w : SOFTER)
-          if (t.find(w) != std::string::npos) step = -0.15f;
-        if (step != 0) {
-          float v = std::max(0.05f, std::min(1.0f, id(speaker_media_player).volume + step));
-          ESP_LOGI("kattio", "Voice volume %s -> %.2f", step > 0 ? "up" : "down", v);
-          id(speaker_media_player).make_call().set_volume(v).perform();
-        }
+    # No word lists here: whether the person wants to end, louder/softer, or anything else is understood from the
+    # whole request by the assistant and the decision model (conversation_control)
   on_intent_progress:
     - lambda: |-
         if (id(timing_log).state && id(first_progress)) {
@@ -576,7 +673,8 @@ voice_assistant:
               } else {
                 id(face).set_mood(kattio::MOOD_ERROR);
               }
-              id(chat_mode) = false;
+              // silence (or an error) ends the conversation
+              id(conversation_open) = false;
   on_client_connected:
     - lambda: id(face).set_connected(true);
     - script.execute: start_wake_word
@@ -610,16 +708,18 @@ script:
           }
 
   # After an end of turn, Home Assistant should hear the silence and end the turn within a second or two. If it
-  # does not, end it from here, so the microphone is never left muted.
+  # does not (turn.ha_end_guard_s), end it from here, so the microphone is never left muted.
   - id: turn_end_guard
     mode: restart
     then:
-      - delay: 5s
+      - delay: !lambda return (uint32_t) (id(tune_ha_end_guard_s) * 1000);
       - if:
           condition:
             lambda: return id(turn_muted);
           then:
-            - lambda: ESP_LOGW("kattio", "Home Assistant did not end the turn after the speaker was done; stopping it");
+            - lambda: |-
+                ESP_LOGW("kattio", "Home Assistant did not end the turn after the speaker was done; stopping it");
+                id(turns).trace("box.end_of_turn", {{"source", "guard", false}, {"reason", "ha_did_not_end", false}});
             - voice_assistant.stop:
             - script.execute: turn_over
 
@@ -662,14 +762,17 @@ script:
           then:
             - micro_wake_word.stop:
 
-  # Runs when an assist pipeline run ends (the TTS response may still be playing)
+  # Runs when an assist pipeline run ends (the TTS response may still be playing). Every conversation is multi-turn:
+  # after the answer it listens again, unless the conversation was ended (end, dismiss, silence, a tap) or the
+  # assistant works on in the background.
   - id: after_run
     mode: restart
     then:
+      # the answer's audio starts within conversation.after_answer_wait_s ...
       - wait_until:
           condition:
             media_player.is_announcing:
-          timeout: 0.6s
+          timeout: !lambda return (uint32_t) (id(tune_after_answer_wait_s) * 1000);
       - wait_until:
           condition:
             and:
@@ -678,8 +781,9 @@ script:
               - not:
                   speaker.is_playing: voice_out
           timeout: 3min
-      # Give the voice assistant a moment to continue the conversation (multi-turn)
-      - delay: 400ms
+      # ... and after it, give the voice assistant a moment to continue the conversation itself
+      # (conversation.after_answer_pause_ms)
+      - delay: !lambda return (uint32_t) id(tune_after_answer_pause_ms);
       - if:
           condition:
             or:
@@ -687,32 +791,41 @@ script:
               # interrupted: it is listening again in a moment
               - script.is_running: interrupted
           then:
-            # The assistant asked a follow-up question: back to green/listening (on_listening)
-            - lambda: id(multi_turn) = true;
+            # The assistant continued the conversation (a question, start_conversation, or an interruption): back
+            # to green/listening (on_listening)
+            - lambda: |-
+                id(multi_turn) = true;
+                id(turns).trace("box.after_answer", {{"decision", "listen", false}, {"by", "assistant", false}});
           else:
             - if:
                 condition:
                   lambda: return id(listen_quietly) && !id(mute).state;
                 then:
-                  # The cat stayed quiet about background noise: listen once more in the same conversation
+                  # The cat stayed quiet about background noise (listen): listen once more in the same conversation
                   - lambda: |-
                       id(listen_quietly) = false;
                       id(multi_turn) = true;
+                      id(turns).trace("box.after_answer", {{"decision", "listen_quietly", false}});
                   - voice_assistant.start:
                       wake_word: !lambda return id(conv_wake_word);
                 else:
                   - if:
                       condition:
                         # While pi works in the background there is nothing to answer yet: show "working" instead,
-                        # and pick the conversation up again once the result is announced (pi_agent_working)
-                        lambda: return id(chat_mode) && !id(mute).state && !id(pi_working);
+                        # and pick the conversation up again once the result is announced (working / ready)
+                        lambda: return id(conversation_open) && !id(mute).state && !id(pi_working);
                       then:
-                        # Chat mode: listen again (same conversation id, so the context carries over). Pass the
-                        # wake word that started it, so HA keeps using the same assistant (pipeline 1 or 2).
-                        - lambda: id(multi_turn) = true;
+                        # Listen again (same conversation id, so the context carries over). Pass the wake word that
+                        # started it, so HA keeps using the same assistant (pipeline 1 or 2).
+                        - lambda: |-
+                            id(multi_turn) = true;
+                            id(turns).trace("box.after_answer", {{"decision", "listen", false}, {"by", "box", false}});
                         - voice_assistant.start:
                             wake_word: !lambda return id(conv_wake_word);
                       else:
+                        - lambda: |-
+                            bool waiting = id(conversation_open) && !id(mute).state && id(pi_working);
+                            id(turns).trace("box.after_answer", {{"decision", waiting ? "wait_working" : "end", false}});
                         - script.execute: end_conversation
 
   - id: answer_on_its_way
@@ -725,13 +838,16 @@ script:
       - turn_stream.stop:
       - lambda: |-
           id(multi_turn) = false;
-          // Chat mode survives a background task, so the conversation continues after its result
-          if (!id(pi_working)) id(chat_mode) = false;
+          // The conversation survives a background task, so it continues after its result
+          if (!id(pi_working)) id(conversation_open) = false;
           auto m = id(face).get_mood();
           if (m == kattio::MOOD_SPEAK || m == kattio::MOOD_LISTEN || m == kattio::MOOD_THINK ||
               m == kattio::MOOD_WAKE || m == kattio::MOOD_READY) {
             id(face).set_mood(kattio::MOOD_IDLE);
           }
+      - script.execute:
+          id: unduck_voice
+          why: end
       - script.execute: show_working
       - script.execute: start_wake_word
 
@@ -779,9 +895,11 @@ script:
             - media_player.stop:
                 announcement: true
 
-  # "Stop" (the wake word model): a ringing timer goes off; while the cat talks it stops and listens (the
-  # conversation goes on); while it listens nothing happens (the words reach the speech-to-text anyway). Whether
-  # the person wants the conversation to end is the integration's call (pi_agent_end).
+  # "Stop" (the wake word model): a ringing timer goes off; while the cat talks its voice ducks at once
+  # (interrupt.duck_level) and it listens, with the word itself replayed into the request ("stop", "stop the music",
+  # "stop, that's enough" mean different things). What was meant comes back from the decision model as
+  # conversation_control (stop_speaking, resume_speaking, listen, end). While it listens nothing happens (the
+  # words reach the speech-to-text anyway).
   - id: handle_stop_word
     then:
       - if:
@@ -794,47 +912,150 @@ script:
                 condition:
                   media_player.is_announcing:
                 then:
-                  - lambda: 'ESP_LOGI("kattio", "\"Stop\" while talking: quiet, listening");'
+                  - lambda: |-
+                      ESP_LOGI("kattio", "\"Stop\" while talking: ducking, listening");
+                      // the model fires at the end of the word: start the request with it
+                      id(replay_ms) = ${stop_word_ms} + (uint32_t) id(tune_replay_lead_ms);
+                      id(replay_since) = millis();
+                  - script.execute:
+                      id: duck_voice
+                      why: stop_word
                   - script.execute: interrupted
                 else:
                   - lambda: 'ESP_LOGD("kattio", "\"Stop\" while listening: nothing to stop");'
 
-  # Interrupted while talking: stop, and listen again in the same conversation (same assistant, same id)
+  # Interrupted while talking (the voice is ducked already): listen again in the same conversation (same
+  # assistant, same id). Home Assistant runs one request per device at a time, so a request that is still answering
+  # is dropped, and its voice with it; a sound that is not part of a request (an announcement through the media
+  # player) plays on ducked until the verdict (conversation_control) or its end.
   - id: interrupted
     mode: single
     then:
       - lambda: |-
           ESP_LOGI("kattio", "Interrupted: listening");
           id(multi_turn) = true;
+          id(conversation_open) = true;
           id(face).set_mood(kattio::MOOD_LISTEN);
-      - voice_assistant.stop:
-      - script.execute: stop_speaking
-      - wait_until:
+      - if:
           condition:
-            not:
-              voice_assistant.is_running:
-          timeout: 2s
-      - script.wait: stop_speaking
+            voice_assistant.is_running:
+          then:
+            - if:
+                condition:
+                  media_player.is_announcing:
+                then:
+                  - lambda: id(turns).trace("box.speak", {{"state", "stopped", false}, {"why", "new_request", false}});
+            - voice_assistant.stop:
+            - script.execute: stop_speaking
+            - wait_until:
+                condition:
+                  not:
+                    voice_assistant.is_running:
+                timeout: 2s
+            - script.wait: stop_speaking
       - voice_assistant.start:
           wake_word: !lambda return id(conv_wake_word);
 
-  # End the conversation (and multi-turn) now
-  - id: stop_conversation
+  # Ducking: "Stop", speech while the cat talks, a continuation. The voice goes down to interrupt.duck_level (of the
+  # speaker's volume, 0-1) at once, without touching the volume setting.
+  - id: duck_voice
+    parameters:
+      why: string
     then:
       - lambda: |-
+          if (id(voice_ducked)) return;
+          bool sounding = id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING ||
+                          id(voice_out).is_running();
+          if (!sounding) return;
+          id(duck_restore_volume) = id(voice_out).get_volume();
+          id(voice_out).set_volume(std::min(id(duck_restore_volume), id(tune_duck_level)));
+          id(voice_ducked) = true;
+          id(turns).trace("box.speak", {{"state", "ducked", false}, {"why", why, false}});
+  - id: unduck_voice
+    parameters:
+      why: string
+    then:
+      - lambda: |-
+          if (!id(voice_ducked)) return;
+          id(voice_out).set_volume(id(duck_restore_volume));
+          id(voice_ducked) = false;
+          id(turns).trace("box.speak", {{"state", "unducked", false}, {"why", why, false}});
+
+  # Conversation control (API action conversation_control and its pi_agent_* aliases)
+  - id: ctl_stop_speaking
+    then:
+      - if:
+          condition:
+            media_player.is_announcing:
+          then:
+            - lambda: id(turns).trace("box.speak", {{"state", "stopped", false}, {"why", "stop_speaking", false}});
+            - script.execute: stop_speaking
+            - script.wait: stop_speaking
+      - script.execute:
+          id: unduck_voice
+          why: stop_speaking
+  # Be quiet and listen once more (no answer; also the noise filter's choice to say nothing)
+  - id: ctl_listen
+    then:
+      - lambda: |-
+          ESP_LOGI("kattio", "Quiet: listening once more");
+          id(listen_quietly) = true;
+      - if:
+          condition:
+            lambda: return id(voice_ducked);
+          then:
+            - script.execute: ctl_stop_speaking
+  # The person ended the conversation ("thanks, that's all", "go back to sleep", said any way: the decision model
+  # hears it): the reply plays, then no more listening
+  - id: ctl_end
+    then:
+      - lambda: |-
+          ESP_LOGI("kattio", "The person ended the conversation: no more listening after the reply");
           id(listen_quietly) = false;
           id(multi_turn) = false;
-          id(chat_mode) = false;
+          id(conversation_open) = false;
+  # What was heard was the TV or the radio, not someone talking to the cat: end without a word
+  - id: ctl_dismiss
+    then:
+      - lambda: |-
+          ESP_LOGI("kattio", "Background noise: ending the conversation quietly");
+          id(listen_quietly) = false;
+          id(multi_turn) = false;
+          id(conversation_open) = false;
           id(face).set_mood(kattio::MOOD_BORED);
-      - voice_assistant.stop:
-      # Full duplex: "Stop" can come while the cat is talking
-      - script.execute: stop_speaking
-      - wait_until:
-          condition:
-            not:
-              voice_assistant.is_running:
-          timeout: 3s
-      - script.execute: start_wake_word
+  # The assistant works on in the background (and is done): the cat shows the "working" face instead of waiting
+  # for an answer, and listens again once the result has been announced (conversation.resume_after_notice_s)
+  - id: ctl_working
+    parameters:
+      working: bool
+    then:
+      - lambda: |-
+          ESP_LOGI("kattio", "The assistant is %s", working ? "working" : "done");
+          if (working) {
+            id(pi_working) = true;
+            id(pi_working_since) = millis();
+          } else if (id(pi_working)) {
+            id(pi_working) = false;
+            if (id(conversation_open)) {
+              id(resume_after_announce) = true;
+              id(resume_since) = millis();
+            }
+          }
+      - script.execute: show_working
+  - id: ctl_loading
+    parameters:
+      loading: bool
+    then:
+      - lambda: |-
+          if (loading != id(pi_loading)) ESP_LOGI("kattio", "assistant %s", loading ? "loading" : "ready");
+          id(pi_loading) = loading;
+          id(pi_loading_refreshed) = millis();
+      - script.execute: show_working
+
+  # Tuning values that live in components
+  - id: apply_tuning
+    then:
+      - lambda: id(turns).set_idle_timeout((uint32_t) (id(tune_stream_idle_s) * 1000));
 
   # The turn detection says the person is talking to Kattio on another device: end this conversation quietly
   - id: conversation_elsewhere
@@ -843,7 +1064,7 @@ script:
           ESP_LOGI("kattio", "The speaker is talking to Kattio on another device: not answering here");
           id(listen_quietly) = false;
           id(multi_turn) = false;
-          id(chat_mode) = false;
+          id(conversation_open) = false;
           id(face).set_mood(kattio::MOOD_IDLE);
           id(face).notice();
       - voice_assistant.stop:
@@ -869,9 +1090,11 @@ script:
                 condition:
                   lambda: return id(face).get_mood() == kattio::MOOD_SPEAK || id(face).get_mood() == kattio::MOOD_READY;
                 then:
+                  # a tap while it talks ends the conversation
                   - lambda: |-
                       id(multi_turn) = false;
-                      id(chat_mode) = false;
+                      id(conversation_open) = false;
+                      id(turns).trace("box.speak", {{"state", "stopped", false}, {"why", "tap", false}});
                   - voice_assistant.stop:
                   - media_player.stop:
                       announcement: true
@@ -920,7 +1143,7 @@ script:
                       announcement: true
             - micro_wake_word.stop:
             - lambda: |-
-                id(chat_mode) = id(multi_turn_on).state;
+                id(conversation_open) = true;
                 id(multi_turn) = false;
                 id(conv_wake_word) = "";  // push to talk always uses the first assistant
                 id(face).set_mood(kattio::MOOD_WAKE);
@@ -978,10 +1201,60 @@ globals:
   - id: listen_quietly
     type: bool
     initial_value: "false"
-  - id: chat_mode
+  # The conversation goes on after each answer (every conversation is multi-turn): set when it starts or listens,
+  # cleared when it ends (end, dismiss, silence, a tap, elsewhere)
+  - id: conversation_open
     type: bool
     restore_value: false
     initial_value: "false"
+  # The voice is ducked (duck_voice), and the speaker volume to go back to
+  - id: voice_ducked
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: duck_restore_volume
+    type: float
+    restore_value: false
+    initial_value: "1.0"
+  # Conversation tuning owned by the box (docs/contracts/tuning.md; set_tuning, kept in flash). The initial values
+  # are the contract's defaults.
+  - id: tuning_hash
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 16
+    initial_value: '""'
+  - id: tune_ha_end_guard_s  # turn.ha_end_guard_s
+    type: float
+    restore_value: true
+    initial_value: "5"
+  - id: tune_replay_lead_ms  # interrupt.replay_lead_ms
+    type: float
+    restore_value: true
+    initial_value: "400"
+  - id: tune_replay_window_ms  # interrupt.replay_window_ms
+    type: float
+    restore_value: true
+    initial_value: "4000"
+  - id: tune_duck_level  # interrupt.duck_level
+    type: float
+    restore_value: true
+    initial_value: "0.2"
+  - id: tune_resume_after_notice_s  # conversation.resume_after_notice_s
+    type: float
+    restore_value: true
+    initial_value: "600"
+  - id: tune_stream_idle_s  # conversation.stream_idle_s
+    type: float
+    restore_value: true
+    initial_value: "180"
+  - id: tune_after_answer_wait_s  # conversation.after_answer_wait_s
+    type: float
+    restore_value: true
+    initial_value: "0.6"
+  - id: tune_after_answer_pause_ms  # conversation.after_answer_pause_ms
+    type: float
+    restore_value: true
+    initial_value: "400"
   # pi (Pi Agent integration) is working on a task in the background
   - id: pi_working
     type: bool
@@ -1180,16 +1453,6 @@ switch:
     name: Turn detection
     id: turn_detection
     icon: "mdi:account-voice"
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
-    entity_category: config
-  # The device's own chat mode: every assistant keeps listening after each answer (until silence or "stop"). Better
-  # left off, with the choice made per assistant (e.g. Pi Agent "Keep the conversation going"): Home Assistant then
-  # tells the device to listen on. When off, saying "let's talk" switches it on for one conversation.
-  - platform: template
-    name: Multi-turn
-    id: multi_turn_on
-    icon: "mdi:message-reply-text"
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
     entity_category: config

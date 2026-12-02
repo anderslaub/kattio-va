@@ -13,7 +13,8 @@ assistant streams to Home Assistant, while the wake word and other listeners kee
 
 From a lambda: ``replay(ms)`` passes on the last ``ms`` of audio before the live audio (e.g. what someone said
 just before the consumer started listening), ``silence_now()`` / ``unsilence()`` silence the live audio from now
-on (audio still being replayed from before that point gets through first).
+on (audio still being replayed from before that point gets through first); ``unsilence_and_replay()`` sounds
+again and passes on what was silenced meanwhile.
 """
 
 import esphome.codegen as cg

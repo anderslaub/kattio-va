@@ -118,7 +118,8 @@ export class ScreenAwake {
 /** A conversation as the page keeps it */
 export interface SavedConversation {
   conversationId: string | null;
-  messages: { role: string; text: string }[];
+  /** id: the message's id in the history (older saves have none) */
+  messages: { id?: string; role: string; text: string }[];
 }
 
 const LAST_KEY = "kattio-panel:last:v1";

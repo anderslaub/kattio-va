@@ -45,6 +45,38 @@ def test_parse_server() -> None:
     assert parse_server("").host == ""
     assert (parse_server("turns.local").host, parse_server("turns.local").port) == ("turns.local", 10330)
     assert (parse_server(" 10.0.0.5:9000 ").host, parse_server("10.0.0.5:9000").port) == ("10.0.0.5", 9000)
+    # IPv6 (#29)
+    assert (parse_server("[fd00::5]:9000").host, parse_server("[fd00::5]:9000").port) == ("fd00::5", 9000)
+    assert (parse_server("[::1]").host, parse_server("[::1]").port) == ("::1", 10330)
+    assert (parse_server("fd00::5").host, parse_server("fd00::5").port) == ("fd00::5", 10330)
+
+
+async def test_relay_over_ipv6(hass: HomeAssistant, hass_ws_client, hass_admin_user) -> None:
+    import socket
+
+    import pytest_socket
+
+    if not socket.has_ipv6:
+        return
+    # the test setup allows only 127.0.0.1
+    pytest_socket.socket_allow_hosts(["127.0.0.1", "::1"])
+    loop = asyncio.get_running_loop()
+    try:
+        transport, service = await loop.create_datagram_endpoint(FakeService, local_addr=("::1", 0), family=socket.AF_INET6)
+    except OSError:
+        return  # no IPv6 on this machine
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        await _add(hass, f"[::1]:{port}")
+        ws = await hass_ws_client(hass)
+        await ws.send_json_auto_id({"type": "kattio/voice/stream"})
+        assert (await ws.receive_json())["success"]
+        handler = (await ws.receive_json())["event"]["handler_id"]
+        await ws.send_bytes(bytes([handler, 4, 1]) + bytes(640))
+        await service.wait(1)
+        assert service.packets[0][0][:4] == b"KTS2"
+    finally:
+        transport.close()
 
 
 async def test_not_configured(hass: HomeAssistant, hass_ws_client, hass_admin_user) -> None:
@@ -80,11 +112,14 @@ async def test_relay(hass: HomeAssistant, hass_ws_client, hass_admin_user) -> No
         assert (seq, flags, turn) == (0, 1 | 4, 1)
         assert b"".join(p[14:] for p in kts[:3]) == audio
         assert [len(p) - 14 for p in kts[:3]] == [1280, 1280, 640]
-        # ... and who the conversation is with: the Home Assistant user, once (then every few seconds)
+        # ... and who the conversation is with: the Home Assistant user's id, a tab and the name, once (then every
+        # few seconds)
         users = [p for p, _ in service.packets if p[:4] == b"KTU2"]
         assert len(users) == 1
         assert struct.unpack_from("<I", users[0], 4)[0] == session
-        assert users[0][8:].decode() == hass_admin_user.name
+        user_id, _, name = users[0][8:].decode().partition("\t")
+        assert user_id == hass_admin_user.id
+        assert name == hass_admin_user.name
 
         # the service: end of turn 1 (complete), then an interruption that began 700 ms ago
         addr = service.packets[0][1]

@@ -10,6 +10,8 @@ export interface KattioApp {
   /** The page is dark (or light), with this background colour (CSS): the app colours the phone's bars to match */
   setTheme?(dark: boolean, background: string): void;
   version?(): string;
+  /** The phone: JSON {"manufacturer": "...", "model": "..."} (Android's Build values, as the Companion app has them) */
+  device?(): string;
 }
 
 /** The app asks again (the assistant gesture while the page is open): the page then calls takeTalkRequest */

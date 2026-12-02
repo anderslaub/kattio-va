@@ -12,10 +12,19 @@ from homeassistant.util import slugify
 
 @dataclass
 class Phone:
-    """A phone with the Companion app: its notify action (notify.<service>) and whether it is an iPhone"""
+    """A phone with the Companion app: its notify action (notify.<service>), whether it is an iPhone, and which
+    phone it is (manufacturer and model, as the Kattio app reports its own: see device_key)"""
 
     service: str
     ios: bool
+    key: str = ""
+
+
+def device_key(manufacturer: str | None, model: str | None) -> str:
+    """One phone model, the same however it is written ("Google", "Pixel 9 Pro" -> "google|pixel 9 pro")"""
+    m = " ".join(str(manufacturer or "").split()).casefold()
+    n = " ".join(str(model or "").split()).casefold()
+    return f"{m}|{n}" if m or n else ""
 
 
 @dataclass
@@ -91,5 +100,5 @@ def phones(hass: HomeAssistant, person: Person) -> list[Phone]:
             os_name = str(config.data.get("os_name") or "")
         ios = os_name.casefold() in ("ios", "ipados") or (device.manufacturer or "").casefold() == "apple"
         if all(p.service != service for p in found):
-            found.append(Phone(service=service, ios=ios))
+            found.append(Phone(service=service, ios=ios, key=device_key(device.manufacturer, device.model)))
     return found

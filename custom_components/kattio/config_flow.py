@@ -1,4 +1,5 @@
-"""Config flow for Kattio: one entry; what the panel uses is set in its options."""
+"""Config flow for Kattio: one entry; what the panel uses is set in its options, and the conversation tuning
+(conversation-tuning.yaml) can be edited there too."""
 
 from __future__ import annotations
 
@@ -18,14 +19,22 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
     TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
+from . import tuning as tuning_mod
+
 from .const import (
+    CONF_AGENT_SERVICE_TOKEN,
+    CONF_AGENT_SERVICE_URL,
     CONF_ICON,
     CONF_OWNER,
     CONF_PIPELINE,
     CONF_TITLE,
     CONF_TURN_SERVER,
+    CONF_TURN_SERVICE_TOKEN,
+    CONF_TURN_SERVICE_URL,
     CONF_USERS,
     DEFAULT_OPTIONS,
     DOMAIN,
@@ -49,8 +58,14 @@ async def _schema(hass: HomeAssistant, chosen: list[str]) -> vol.Schema:
             ),
             vol.Optional(CONF_TURN_SERVER): TextSelector(),
             vol.Optional(CONF_OWNER): EntitySelector(EntitySelectorConfig(domain="person")),
+            vol.Optional(CONF_TURN_SERVICE_URL): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+            vol.Optional(CONF_TURN_SERVICE_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+            vol.Optional(CONF_AGENT_SERVICE_URL): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+            vol.Optional(CONF_AGENT_SERVICE_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
         }
     )
+
+TUNING_FIELD = "tuning"
 
 
 def _clean(user_input: dict[str, Any]) -> dict[str, Any]:
@@ -80,16 +95,52 @@ class KattioConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class KattioOptionsFlow(OptionsFlow):
-    """Change what the panel uses."""
+    """Change what the panel uses, or the conversation tuning."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(step_id="init", menu_options=["settings", "tuning"])
+
+    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
             # a field cleared in the form is left out: back to its default
             return self.async_create_entry(data=_clean(user_input))
         current = {**DEFAULT_OPTIONS, **self.config_entry.options}
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=self.add_suggested_values_to_schema(
                 await _schema(self.hass, list(current[CONF_USERS] or [])), current
             ),
+        )
+
+    async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """conversation-tuning.yaml as text: checked against the contract's keys before it is saved"""
+        state = tuning_mod.state(self.hass)
+        errors: dict[str, str] = {}
+        problems = ""
+        if user_input is not None:
+            text = str(user_input.get(TUNING_FIELD) or "")
+            checked = await tuning_mod.async_save_text(self.hass, text)
+            if not checked.errors:
+                # the options stay as they are (the panel is not reloaded for this)
+                return self.async_create_entry(data=dict(self.config_entry.options))
+            errors["base"] = "invalid_tuning"
+            problems = "\n".join(f"- {e}" for e in checked.errors)
+        else:
+            text = await self.hass.async_add_executor_job(tuning_mod.read_text, state.path)
+            if state.errors:
+                problems = "\n".join(f"- {e}" for e in state.errors)
+        notes = "\n".join(f"- {w}" for w in state.warnings) if not errors else ""
+        payload = tuning_mod.current(self.hass)
+        return self.async_show_form(
+            step_id="tuning",
+            data_schema=vol.Schema(
+                {vol.Required(TUNING_FIELD, default=text): TextSelector(TextSelectorConfig(multiline=True))}
+            ),
+            errors=errors,
+            description_placeholders={
+                "file": tuning_mod.FILE_NAME,
+                "hash": str(payload.get("hash")),
+                "problems": problems or "none",
+                "notes": notes or "none",
+            },
         )

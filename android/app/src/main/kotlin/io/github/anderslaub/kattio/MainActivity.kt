@@ -300,6 +300,14 @@ class MainActivity : ComponentActivity() {
 
     @JavascriptInterface
     fun version(): String = BuildConfig.VERSION_NAME
+
+    /**
+     * Which phone this is, as the Home Assistant Companion app registers it (manufacturer and model): notifications
+     * open the Kattio app on this phone only, not on the user's other phones
+     */
+    @JavascriptInterface
+    fun device(): String =
+      org.json.JSONObject().put("manufacturer", android.os.Build.MANUFACTURER).put("model", android.os.Build.MODEL).toString()
   }
 
   /** "rgb(17, 17, 20)" or "#111114" */

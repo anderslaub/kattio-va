@@ -121,6 +121,23 @@ void MicTap::unsilence() {
   this->silence_from_ = NONE;
 }
 
+void MicTap::unsilence_and_replay() {
+  LockGuard guard(this->lock_);
+  if (this->silence_from_ == NONE)
+    return;
+  if (this->capacity_ > 0) {
+    uint64_t oldest = this->written_ > this->capacity_ ? this->written_ - this->capacity_ : 0;
+    uint64_t from = std::max(this->silence_from_, oldest);
+    // a replay still before the silence carries on by itself; otherwise go back to where the silence began
+    if (!this->replaying_ || this->cursor_ > from) {
+      this->cursor_ = from;
+      this->replaying_ = from < this->written_;
+    }
+    ESP_LOGD(TAG, "Sound again, replaying the silenced %u bytes", (unsigned) (this->written_ - from));
+  }
+  this->silence_from_ = NONE;
+}
+
 void MicTap::start() {
   if (this->want_running_)
     return;

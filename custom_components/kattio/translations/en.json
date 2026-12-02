@@ -10,14 +10,22 @@
           "pipeline": "Assist pipeline",
           "users": "Who may use it",
           "turn_server": "Turn detection server",
-          "owner": "Owner"
+          "owner": "Owner",
+          "turn_service_url": "Turn and speech service (HTTP)",
+          "turn_service_token": "Turn and speech service token",
+          "agent_service_url": "Agent service (HTTP)",
+          "agent_service_token": "Agent service token"
         },
         "data_description": {
           "title": "Shown in the sidebar and at the top of the page",
           "pipeline": "The assistant the page talks to: its conversation agent, speech-to-text and text-to-speech. Empty: the preferred pipeline.",
           "users": "Empty: everyone with a Home Assistant login",
           "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection.",
-          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then."
+          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then.",
+          "turn_service_url": "Optional: the HTTP address of the turn and speech service (e.g. http://host:port). Kattio sends it the conversation tuning and collects its trace. Empty: neither.",
+          "turn_service_token": "Optional: the token it asks for (sent as a bearer token).",
+          "agent_service_url": "Optional: the HTTP address of the conversation agent's service (its /v1/tuning and /v1/trace). Kattio sends it the conversation tuning and collects its trace. Empty: neither.",
+          "agent_service_token": "Optional: the token it asks for (sent as a bearer token)."
         }
       }
     },
@@ -28,6 +36,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "Kattio",
+        "menu_options": {
+          "settings": "Settings",
+          "tuning": "Conversation tuning"
+        }
+      },
+      "settings": {
         "title": "Kattio panel",
         "data": {
           "title": "Title",
@@ -35,16 +50,34 @@
           "pipeline": "Assist pipeline",
           "users": "Who may use it",
           "turn_server": "Turn detection server",
-          "owner": "Owner"
+          "owner": "Owner",
+          "turn_service_url": "Turn and speech service (HTTP)",
+          "turn_service_token": "Turn and speech service token",
+          "agent_service_url": "Agent service (HTTP)",
+          "agent_service_token": "Agent service token"
         },
         "data_description": {
           "title": "Shown in the sidebar and at the top of the page",
           "pipeline": "The assistant the page talks to: its conversation agent, speech-to-text and text-to-speech. Empty: the preferred pipeline.",
           "users": "Empty: everyone with a Home Assistant login",
           "turn_server": "Optional: a turn detection service (host or host:port, UDP, the same protocol as the Kattio boxes use). It hears when you are done speaking, also with a TV in the background, and when you interrupt the answer. Empty: Home Assistant's own end-of-speech detection.",
-          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then."
+          "owner": "Who Kattio tells what has no clear receiver: heartbeats, wake-ups and results it can't tie to anyone, messages for someone it doesn't know. Everyone else gets what belongs to their own conversations, as notifications on their phones (Companion app) and browsers when they aren't talking to Kattio right then.",
+          "turn_service_url": "Optional: the HTTP address of the turn and speech service (e.g. http://host:port). Kattio sends it the conversation tuning and collects its trace. Empty: neither.",
+          "turn_service_token": "Optional: the token it asks for (sent as a bearer token).",
+          "agent_service_url": "Optional: the HTTP address of the conversation agent's service (its /v1/tuning and /v1/trace). Kattio sends it the conversation tuning and collects its trace. Empty: neither.",
+          "agent_service_token": "Optional: the token it asks for (sent as a bearer token)."
+        }
+      },
+      "tuning": {
+        "title": "Conversation tuning",
+        "description": "The values that shape a conversation: when a turn is over, interruptions, how a conversation goes on and ends, voices, answers ({file} in Home Assistant's configuration folder; the keys are described in docs/contracts/tuning.md). Set only what you change; every other key keeps its default. Saving checks the file and sends it to the boxes and services at once.\n\nIn effect now: {hash}. Problems: {problems}. Notes: {notes}.",
+        "data": {
+          "tuning": "conversation-tuning.yaml"
         }
       }
+    },
+    "error": {
+      "invalid_tuning": "The tuning was not saved: {problems}"
     }
   },
   "services": {
@@ -77,6 +110,10 @@
           "description": "Values for the prompt: each fills its {name} placeholder; values without one are listed under the prompt (e.g. who came home, or which sensor triggered)."
         }
       }
+    },
+    "reload_tuning": {
+      "name": "Reload conversation tuning",
+      "description": "Read conversation-tuning.yaml again and send it to the boxes and services (it is also read by itself a little after it changes)."
     }
   }
 }

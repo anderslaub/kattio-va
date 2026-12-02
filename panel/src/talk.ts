@@ -1,7 +1,11 @@
 /**
  * A spoken conversation, as with a Kattio box: the microphone stays open for the whole conversation, each request goes
  * through Home Assistant's Assist pipeline (speech to text, the agent, the answer out loud), and after each answer the
- * page listens again, until nobody says anything, a goodbye ("bye bye", "stop talking"), or a tap.
+ * page listens again, as long as the agent wants the conversation to go on (Home Assistant's continue_conversation:
+ * the agent decides what was meant, never a list of words here), until nobody says anything, or a tap.
+ *
+ * The timings (how long a silence ends it, what counts as speech, the longest request, how far back a replay starts)
+ * come from the conversation tuning, with the panel's config (TalkTuning).
  *
  * With a turn detection service (the Kattio integration's "Turn detection server"), the microphone also goes there,
  * through the integration (see custom_components/kattio/voice.py), as the boxes' audio does: it says when the speaker
@@ -13,10 +17,11 @@ import { errorText, replyReader, runMessage, type Hass, type PipelineEvent, type
 
 export type TalkState = "starting" | "listening" | "thinking" | "speaking";
 /**
- * stopped: by the page (a tap); quiet: nobody spoke; dismissed: a goodbye; hidden: the page went out of sight;
- * elsewhere: the person went on talking to Kattio on another device (the turn detection said so)
+ * stopped: by the page (a tap); quiet: nobody spoke; ended: the agent ended the conversation (it did not ask for it to
+ * go on); hidden: the page went out of sight; elsewhere: the person went on talking to Kattio on another device (the
+ * turn detection said so)
  */
-export type TalkEnd = "stopped" | "quiet" | "dismissed" | "error" | "hidden" | "elsewhere";
+export type TalkEnd = "stopped" | "quiet" | "ended" | "error" | "hidden" | "elsewhere";
 
 export interface TalkHandlers extends ReplyHandlers {
   onState(state: TalkState): void;
@@ -28,6 +33,8 @@ export interface TalkHandlers extends ReplyHandlers {
   onInterrupted(): void;
   /** How loud the answer is right now, 0..1 */
   onLevel(level: number): void;
+  /** Someone started speaking in a request (voice activity) */
+  onSpeech?(): void;
   /** The conversation is over */
   onEnd(reason: TalkEnd): void;
 }
@@ -46,34 +53,56 @@ export interface TalkOptions {
   conversationId(): string | null;
   /** A turn detection service is set in the integration */
   turnDetection: boolean;
+  /** The conversation tuning's values (defaults where the panel's config has none) */
+  tuning?: Partial<TalkTuning>;
+}
+
+/** The conversation tuning's keys a spoken conversation uses (docs/contracts/tuning.md) */
+export interface TalkTuning {
+  /** turn.listen.quiet_end_s: no speech this long after listening starts: the conversation is over */
+  quietEndMs: number;
+  /** turn.listen.speech_rms: loudness (RMS, 0..1) that counts as speech */
+  speechRms: number;
+  /** turn.listen.speech_ms: that long above it is speech */
+  speechMs: number;
+  /** turn.end.max_turn_s: the longest request */
+  maxRequestMs: number;
+  /** interrupt.replay_lead_ms: a replay starts this much before the interruption, so the first word is whole */
+  replayLeadMs: number;
+}
+
+/** Today's values: used for any key the tuning does not give */
+export const DEFAULT_TALK_TUNING: TalkTuning = {
+  quietEndMs: 8000,
+  speechRms: 0.02,
+  speechMs: 250,
+  maxRequestMs: 30000,
+  replayLeadMs: 400,
+};
+
+/** The panel config's tuning ({hash, values: {"turn.listen.quiet_end_s": 8, ...}}) as the talk's numbers */
+export function talkTuning(config?: { values?: Record<string, unknown> } | null): TalkTuning {
+  const v = config?.values ?? {};
+  const num = (key: string, scale: number, fallback: number): number => {
+    const x = v[key];
+    return typeof x === "number" && Number.isFinite(x) && x >= 0 ? x * scale : fallback;
+  };
+  const d = DEFAULT_TALK_TUNING;
+  return {
+    quietEndMs: num("turn.listen.quiet_end_s", 1000, d.quietEndMs),
+    speechRms: num("turn.listen.speech_rms", 1, d.speechRms),
+    speechMs: num("turn.listen.speech_ms", 1, d.speechMs),
+    maxRequestMs: num("turn.end.max_turn_s", 1000, d.maxRequestMs),
+    replayLeadMs: num("interrupt.replay_lead_ms", 1, d.replayLeadMs),
+  };
 }
 
 const RATE = 16000;
-/** No speech this long after listening starts: the conversation is over */
-const QUIET_MS = 8000;
-/** Longest request */
-const MAX_REQUEST_MS = 30000;
 /** Kept for passing on an interruption: from where it began */
 const HISTORY_MS = 8000;
-/** Speech for the quiet check: loudness (RMS, 0..1) and how long */
-const SPEECH_RMS = 0.02;
-const SPEECH_MS = 250;
-/** A little before the interruption's start, so the first word is whole */
-const REPLAY_EXTRA_MS = 400;
 
 const FLAG_LISTENING = 4;
 const FLAG_SPEAKING = 8;
-
-/** Ends the conversation right away, without an answer (as on the boxes) */
-const GOODBYES = [
-  "stop talking", "shut up", "bye bye", "go back to sleep",
-  "hold mund", "hold op med at snakke", "farvel", "gå i seng",
-];
-
-export function isGoodbye(text: string): boolean {
-  const t = ` ${text.toLowerCase().replace(/[-,.!?]/g, " ").replace(/\s+/g, " ").trim()} `;
-  return GOODBYES.some((g) => t.includes(` ${g} `));
-}
 
 const WORKLET = `
 registerProcessor("kattio-mic", class extends AudioWorkletProcessor {
@@ -194,6 +223,8 @@ interface Run {
   /** Its answer is being played */
   playing: boolean;
   failed: boolean;
+  /** The agent wants the conversation to go on after this answer */
+  continues: boolean;
   read: (ev: PipelineEvent) => boolean;
   timers: number[];
 }
@@ -202,6 +233,7 @@ interface Run {
  * Start a conversation. Call it from the tap itself (not after an await): sound may only start from a tap.
  */
 export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers): Talk {
+  const tune: TalkTuning = { ...DEFAULT_TALK_TUNING, ...(opts.tuning ?? {}) };
   // made right away, inside the tap
   const playCtx = new AudioContext();
   void playCtx.resume();
@@ -271,7 +303,7 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
     } else if (ev.type === "end_of_turn") {
       if (ev.turn === (turn & 0xff) && run?.open && flags & FLAG_LISTENING) endRequest();
     } else if (ev.type === "interrupt") {
-      if (run?.playing) interrupt((ev.ago_ms ?? 0) + REPLAY_EXTRA_MS);
+      if (run?.playing) interrupt((ev.ago_ms ?? 0) + tune.replayLeadMs);
     } else if (ev.type === "elsewhere") {
       finish("elsewhere");
     }
@@ -334,6 +366,8 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
   const maybeNext = (r: Run) => {
     if (over || r !== run || !r.ended || r.playing) return;
     if (r.failed) return finish("error");
+    // the agent decides whether the conversation goes on (its end decision, not words heard here)
+    if (!r.continues) return finish("ended");
     listen(0);
   };
 
@@ -395,13 +429,15 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
         r.heard = true;
         const text = (data.stt_output?.text ?? "").trim();
         handlers.onHeard(text);
-        if (text && isGoodbye(text)) return finish("dismissed");
         handlers.onState("thinking");
         break;
       }
       case "intent-progress":
         // the answer is spoken while it is still being written
         if (data.tts_start_streaming && r.streamable && r.ttsUrl) play(r, r.ttsUrl);
+        break;
+      case "intent-end":
+        r.continues = data.intent_output?.continue_conversation === true;
         break;
       case "tts-end":
         if (data.tts_output?.url) play(r, data.tts_output.url);
@@ -436,23 +472,24 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
       ended: false,
       playing: false,
       failed: false,
+      continues: false,
       read: replyReader(handlers),
       timers: [],
     };
     run = r;
-    speechMs = replayMs > 0 ? SPEECH_MS : 0;
+    speechMs = replayMs > 0 ? tune.speechMs : 0;
     setFlags((flags & FLAG_SPEAKING) | FLAG_LISTENING);
     handlers.onTurn();
     handlers.onState("listening");
     r.timers.push(
       window.setTimeout(() => {
-        if (r === run && r.open && speechMs < SPEECH_MS) {
+        if (r === run && r.open && speechMs < tune.speechMs) {
           dropRun(r);
           handlers.onHeard("");
           finish("quiet");
         }
-      }, QUIET_MS),
-      window.setTimeout(endRequest, MAX_REQUEST_MS),
+      }, tune.quietEndMs),
+      window.setTimeout(endRequest, tune.maxRequestMs),
     );
     const input: Record<string, unknown> = { sample_rate: RATE };
     // the turn detection service decides when the request is complete (Home Assistant's own detection would end
@@ -496,7 +533,12 @@ export function startTalk(hass: Hass, opts: TalkOptions, handlers: TalkHandlers)
     let sum = 0;
     for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
     const rms = Math.sqrt(sum / pcm.length) / 32768;
-    if (run?.open) speechMs = rms >= SPEECH_RMS ? speechMs + (pcm.length / RATE) * 1000 : Math.max(0, speechMs - 5);
+    if (run?.open) {
+      const was = speechMs;
+      speechMs = rms >= tune.speechRms ? speechMs + (pcm.length / RATE) * 1000 : Math.max(0, speechMs - 5);
+      // someone is talking to the page: it counts as used (presence for notices)
+      if (was < tune.speechMs && speechMs >= tune.speechMs) handlers.onSpeech?.();
+    }
     toTurns(pcm);
     const r = run;
     if (r?.open) {

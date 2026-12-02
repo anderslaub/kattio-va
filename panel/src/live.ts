@@ -7,6 +7,7 @@
  * service worker (kattio-sw.js), which shows them with no Home Assistant tab open.
  */
 import type { Hass } from "./assist";
+import { kattioApp } from "./app";
 
 export interface LiveMessage {
   /** "message": for the open conversation; "notice": for another one (or a hidden page), shown as a banner */
@@ -15,6 +16,14 @@ export interface LiveMessage {
   conversation_id: string | null;
   text: string;
   title?: string;
+  /** The message's id in the history (the page keeps it under this id, so it is not saved twice) */
+  message_id?: string | null;
+}
+
+/** The parts of Home Assistant's connection that say it came back */
+interface Reconnecting {
+  addEventListener?(event: "ready", cb: () => void): void;
+  removeEventListener?(event: "ready", cb: () => void): void;
 }
 
 /** Presence is sent at most this often while the page is used (the integration counts a minute as "there") */
@@ -26,6 +35,8 @@ export class LivePage {
   private conversationId: string | null = null;
   private lastActive = 0;
   private stopped = false;
+  private isTalking = false;
+  private connection?: Reconnecting;
 
   constructor(
     private readonly hass: () => Hass,
@@ -34,13 +45,17 @@ export class LivePage {
 
   async start(conversationId: string | null, app: boolean): Promise<void> {
     this.conversationId = conversationId;
+    const msg: Record<string, unknown> = {
+      type: "kattio/subscribe",
+      page: this.page,
+      conversation_id: conversationId,
+      app,
+    };
+    // in the Kattio app: which phone it is, so notifications open the app only where it is installed
+    const device = appDevice();
+    if (app && device) msg.device = device;
     try {
-      this.unsubscribe = await this.hass().connection.subscribeMessage<LiveMessage>((m) => this.onMessage(m), {
-        type: "kattio/subscribe",
-        page: this.page,
-        conversation_id: conversationId,
-        app,
-      });
+      this.unsubscribe = await this.hass().connection.subscribeMessage<LiveMessage>((m) => this.onMessage(m), msg);
       this.lastActive = Date.now();
       if (this.stopped) void this.stop();
     } catch (err) {
@@ -48,11 +63,15 @@ export class LivePage {
       console.info("Kattio: no live messages from Home Assistant", err);
     }
     document.addEventListener("visibilitychange", this.onVisibility);
+    // after a reconnect the subscription is renewed with what it said first: say again what is shown now
+    this.connection = this.hass().connection as unknown as Reconnecting;
+    this.connection.addEventListener?.("ready", this.onReconnect);
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
     document.removeEventListener("visibilitychange", this.onVisibility);
+    this.connection?.removeEventListener?.("ready", this.onReconnect);
     const u = this.unsubscribe;
     this.unsubscribe = undefined;
     await u?.().catch(() => undefined);
@@ -71,18 +90,45 @@ export class LivePage {
     this.send({ active: true });
   }
 
+  /** A spoken conversation started or ended: while it goes on, someone is there (nobody needs to touch the page) */
+  talking(on: boolean): void {
+    if (on === this.isTalking) return;
+    this.isTalking = on;
+    this.send({ talking: on, active: true });
+  }
+
   private readonly onVisibility = () => {
     const visible = document.visibilityState === "visible";
     this.send({ visible, active: visible });
   };
 
-  private send(update: Record<string, unknown>): void {
+  private readonly onReconnect = () => {
+    const visible = document.visibilityState === "visible";
+    const update = { conversation_id: this.conversationId, visible, active: visible, talking: this.isTalking };
+    this.send(update, () => window.setTimeout(() => this.send(update), 1000));
+  };
+
+  private send(update: Record<string, unknown>, failed?: () => void): void {
     if (!this.unsubscribe) return;
     if (update.active) this.lastActive = Date.now();
     this.hass()
       .callWS({ type: "kattio/presence", page: this.page, ...update })
-      .catch(() => undefined);
+      .catch(() => failed?.());
   }
+}
+
+/** The phone the Kattio app runs on ({manufacturer, model}, as the Companion app registers it), if it says */
+function appDevice(): { manufacturer: string; model: string } | null {
+  try {
+    const raw = kattioApp()?.device?.();
+    const d = raw ? JSON.parse(raw) : null;
+    if (d && typeof d.manufacturer === "string" && typeof d.model === "string") {
+      return { manufacturer: d.manufacturer, model: d.model };
+    }
+  } catch {
+    // an older app
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------------------------------ browser notifications
