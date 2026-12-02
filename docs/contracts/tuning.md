@@ -79,7 +79,7 @@ someone tunes it.
 | `conversation.meant_p` | 0.3 | P(meant for the assistant) at or above: answer it | bridge `screenThreshold` |
 | `conversation.meant_unknown_retry_p` | 0.8 | ... for an unknown voice answering a noise remark while media plays | bridge `screenUnknownThreshold` |
 | `conversation.noise_retry_s` | 120 | after a noise remark, the next text this soon is the answer to it | pi_agent `NOISE_RETRY_SECONDS` |
-| `conversation.rewake_continue_s` | — (new; proposed 120) | a wake word on the same device this soon continues the last conversation | new |
+| `conversation.rewake_continue_s` | — (new; proposed 120) | a new conversation this soon continues the person's last one (recognised voice or Home Assistant user, any device), or the device's last one (an unknown voice: on trial, the agent checks who it is) | new |
 | `conversation.notice_reply_s` | — (new; proposed 300) | a reply this soon after a notice continues the notice's conversation | new |
 | `conversation.notice_expects_answer_p` | — (new; proposed 0.5) | decision model's P(the notice expects a reply) at or above: speak it with `start_conversation` and listen | new |
 | `conversation.resume_after_notice_s` | 600 | the box listens again after a background result in chat mode, if it comes this soon ⚠ (HA's chat log lasts 300 s) | firmware `resume_since` |

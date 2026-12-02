@@ -47,9 +47,9 @@ each pipeline run (the `trace` event below). The bridge gets `thread` and `satel
 | `turn.interrupt` | turn service | `who`, `text`, `p`, `echo_sim`, `heard_part`, `decided` (true/false and why) |
 | `turn.elsewhere` | turn service | `person`, `other_satellite`, `why` |
 | `stt.result` | speech service | `text`, `parts` [{voice, name, score, start, end}], `ms` (STT time), `conversation_speaker_hint` |
-| `agent.turn` | backend | `session`, `new_session`, `notes` (which notes went in front: context, time, waiting, unknown-voice, interruption, cut-off), `screen` {stage, p, verdict}, `end_p`, `decision_queries` [{question, readings, p}], `timing` (first token, first text, done), `tools` [{name, ms}], `detached`, `empty_retry`, `aborted` {why, heard_chars} |
+| `agent.turn` | backend | `session`, `from` (the client's address), `new_session`, `notes` (which notes went in front: context, time, waiting, unknown-voice, voice-check, interruption, cut-off), `screen` {stage, p, verdict}, `end_p`, `decision_queries` [{question, readings, p}], `timing` (first token, first text, done), `tools` [{name, ms}], `detached`, `empty_retry`, `aborted` {why, heard_chars} |
 | `agent.job` | backend | `job`, `job_type`, `model`, `queued_ms`, `run_ms`, `status`, `reported` |
-| `voice.thread` | voice layer | `thread`, `new`, `why` (`new` / `conversation` / `rewake` / `notice`), `session` |
+| `voice.thread` | voice layer | `thread`, `new`, `why` (`new` / `conversation` / `notice` / `person` / `rewake` / `check` / `other_person`), `session`, `person` (the voice label or the Home Assistant user's first name; `?` for an unknown voice), `voice_check` (whose voice to check, when a new wake word continued a conversation on trial) |
 | `voice.continuation` | voice layer | `after_ms`: the next request is marked a continuation |
 | `voice.control` | voice layer | `command`, `action` (the box action called), `sent` |
 | `voice.after_answer` | voice layer | `continue_conversation`, `why`, `control` |
