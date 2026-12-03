@@ -57,8 +57,9 @@ harmless.
 ## Fixed after deploy (2026-12-02/03)
 
 - wygate: no words recognised → the voice alone never ends the turn (waits `max_pause_s`).
-- wygate: an empty STT final takes the turn service's live transcript of that turn (the pipeline audio lost a
-  sentence spoken over the end of Kattio's answer; trace `stt.result` `source: "turn"`). Re-transcription only
+- wygate: an empty STT final takes the turn service's live transcript of that turn (a clear sentence came out
+  empty; the cause given then, echo cancellation on the pipeline audio only, is **disproven**: both paths read
+  `box_mic`; cause unknown; trace `stt.result` `source: "turn"`). Re-transcription only
   without a turn service.
 - Bridge security: the agent once called its own bridge with curl and the env token (the "default" session, a
   second hamster). Now: token removed from the env the agent's shell inherits; `PI_BRIDGE_REFUSE_LOCAL` (on in

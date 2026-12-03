@@ -7,7 +7,7 @@ system: [iteration-1-status.md](iteration-1-status.md).
 ## 1. Decisions the user still has to make
 
 1. **Roll box 1 back** to the pre-iteration-1 firmware (commit `6f5921d`) so Kattio works meanwhile? Not done.
-2. **Run the audio tests** (section 3)?
+2. **Run the recognition tests** (section 3)?
 3. **Where the audio flows** (section 5).
 
 ## 2. What happened (evidence, 2026-12-03)
@@ -28,7 +28,7 @@ system: [iteration-1-status.md](iteration-1-status.md).
 |---|---|
 | Turns cut at wrong times, interruptions not heard, notices killing turns | Yes: caused by the one-run-per-turn pipeline |
 | Box stuck in "listening" | Maybe: if dropping `voice_assistant` frees the RAM (unproven) |
-| Speech recognition worse than 2-3 days ago | **Not by itself.** The same mic audio would feed it |
+| Speech recognition worse than 2-3 days ago | **No.** If wygate's labeller is the cause, reverting or fixing it solves it; a new engine would carry the same bug |
 | Context bloated with mishearings; Kattio "dumber" | **No.** Prompt, notes and memory-summary work |
 
 Recognition, checked in the source:
@@ -38,10 +38,19 @@ Recognition, checked in the source:
   understood to work; not read in its source.)
 - Differences on the pipeline path: `noise_suppression_level: 2` (HA-side processing the turn stream does not get;
   `kattio-common.yaml`), and `va_mic`'s muting/replay at turn ends.
-- Candidate causes, **untested**: that noise suppression; the untuned software AEC since box 1 went full duplex
-  with its external speaker (12-01); a TV/video in the room (unknown-voice turns).
-- Tests: say the same sentences with the switch "Echo cancellation" off and on; build once with
-  `noise_suppression_level: 0`; compare in wygate's trace.
+- `noise_suppression_level: 2` and `auto_gain: 0dBFS` date from November (`40596c9`, `141b898`): unchanged in the
+  window, so they don't explain a **regression** (they may still cost accuracy).
+- Candidate causes of the regression, **untested**, in date order:
+  1. 12-01: box 1 full duplex with the external speaker and untuned software echo cancellation (`6f5921d`). Kattio
+     was reported working well around then, so weaker than it looks.
+  2. 12-02: wygate iteration 1 (`6419322`): `speakers.py` (+154 lines: conversation hint, `new_id_min_s`, run
+     splitting) and `wyoming_stt.py`. The labeller visibly damages finals: 01:46:37 a one-speaker sentence came out
+     as "...Yes [unknown voice 7484] , that working will be a choice" while the live partial was clean.
+  3. 12-03: wygate v48/v49 (empty-final handling) and the iteration-1 firmware flash.
+  4. Any day: a TV/video in the room (unknown-voice turns).
+- Tests, each cheap and reversible: (1) deploy wygate `00aaa9e` (12-01) for an evening (it lacks the tuning push,
+  trace and `decide_url`, so expect those to stop); (2) separately, flash box 1 with `6f5921d`. Echo cancellation
+  can be switched off on the box for a third comparison.
 
 ## 4. Constraints the user has decided
 
@@ -83,7 +92,7 @@ through the entity (local engines only), (3) final text only.
   `async_announce` and `async_start_conversation` are overridable. **Not proven**: that a satellite which never
   runs an Assist pipeline behaves well (state handling goes through `async_accept_pipeline_from_satellite` and
   `async_internal_*`). Spike it.
-- The user's HA version was not checked.
+- The user's HA is 2026.11.3, newer than the checked sources: recheck these against 2026.11 in the spike.
 
 Not checked: how to get answer audio down to an ESPHome device without `voice_assistant` (try `media_player`
 playing a URL the integration serves before streaming); what dropping `voice_assistant` frees in RAM; wake word,
