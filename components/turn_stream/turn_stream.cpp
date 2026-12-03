@@ -276,6 +276,9 @@ void TurnStream::trace(const char *type, std::initializer_list<TraceField> field
     return;
   const std::string session = ids ? this->session_hex() : std::string();
   const std::string turn = to_string((unsigned) this->turn_);
+  // the request only points at these strings: they must all live until it is sent (a temporary here sent freed
+  // memory, and Home Assistant dropped the connection)
+  const std::string type_name(type);
   // text goes as data (never parsed); numbers and bools as data_template, which Home Assistant renders into
   // numbers and bools
   uint8_t n_data = 2 + (session.empty() ? 0 : 1);  // type, tuning, box_session
@@ -283,16 +286,16 @@ void TurnStream::trace(const char *type, std::initializer_list<TraceField> field
   for (const auto &f : fields)
     (f.number ? n_template : n_data)++;
   api::HomeassistantActionRequest req;
-  req.service = StringRef("esphome.conversation_trace");
+  req.service = ProgmemStringRef(StringRef("esphome.conversation_trace"));
   req.is_event = true;
   req.data.init(n_data);
   req.data_template.init(n_template);
   auto add = [](FixedVector<api::HomeassistantServiceMap> &to, const char *key, const std::string &value) {
     auto &kv = to.emplace_back();
-    kv.key = StringRef(key);
-    kv.value = StringRef(value);
+    kv.key = ProgmemStringRef(StringRef(key));
+    kv.value = ProgmemStringRef(StringRef(value));
   };
-  add(req.data, "type", std::string(type));
+  add(req.data, "type", type_name);
   add(req.data, "tuning", this->trace_tuning_);
   if (!session.empty())
     add(req.data, "box_session", session);

@@ -300,6 +300,9 @@ media_player:
     volume_min: 0.45
     volume_max: 0.75
     volume_initial: 0.9  # first boot only; after that the last volume is remembered
+    # internal RAM is tight: with the download and decode stacks there, the network ran out of memory while a reply
+    # was fetched (the answer stalled for 26-36 s, or was never heard)
+    task_stack_in_psram: true
     announcement_pipeline:
       speaker: voice_out
       format: FLAC
@@ -363,7 +366,7 @@ media_player:
             # blink between an answer and the next turn
             - lambda: |-
                 if (id(face).get_mood() == kattio::MOOD_SPEAK)
-                  id(face).set_mood(id(conversation_open) && !id(pi_working) ? kattio::MOOD_LISTEN : kattio::MOOD_IDLE);
+                  id(face).set_mood(kattio::MOOD_IDLE);  // green only when on_listening says so
             - script.execute: show_working
             # A background task's result was just announced in a conversation that waited for it: carry on with it
             # (conversation.resume_after_notice_s)
@@ -683,6 +686,12 @@ voice_assistant:
     - micro_wake_word.stop:
     - script.execute: turn_over
     - turn_stream.stop:
+    # the run is gone with the connection: no conversation is left to show or to resume
+    - lambda: |-
+        id(conversation_open) = false;
+        id(multi_turn) = false;
+        id(listen_quietly) = false;
+        id(face).set_mood(kattio::MOOD_IDLE);
   on_timer_started:
     - script.execute: update_timer
   on_timer_updated:
@@ -1297,6 +1306,25 @@ touchscreen:
       - script.execute: on_tap
 
 interval:
+  # The face must not claim to listen or think when nothing does (a run that never started, or died without
+  # on_end/on_error): after 5 s of that, end the conversation
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              static uint8_t stale = 0;
+              auto m = id(face).get_mood();
+              bool claims = m == kattio::MOOD_LISTEN || m == kattio::MOOD_THINK;
+              bool busy = id(va).is_running() || id(after_run).is_running() || id(interrupted).is_running() ||
+                          id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING;
+              stale = claims && !busy ? stale + 1 : 0;
+              if (stale < 5) return false;
+              stale = 0;
+              return true;
+          then:
+            - lambda: ESP_LOGW("kattio", "Face showed listening/thinking with no run; ending the conversation");
+            - script.execute: end_conversation
   # An announcement that sends no audio for 45 s is stuck (a stale stream, or a reply stream that died): stop it,
   # or the media player stays "announcing" and no new reply can be played as a stream
   - interval: 5s
@@ -1316,6 +1344,20 @@ interval:
           then:
             - lambda: ESP_LOGW("kattio", "Announcing without audio for 45 s; stopping it");
             - script.execute: stop_speaking
+  # A player that survives a stop is wedged: nothing can be said or heard until a restart. Never show "listening"
+  # meanwhile; restart when it has been silent and "announcing" for 70 s (after the stop above has had its go)
+  - interval: 5s
+    then:
+      - lambda: |-
+          static uint8_t stuck = 0;
+          bool silent = id(speaker_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING &&
+                        (!id(voice_out).is_running() || id(voice_out).dry_ms() > 5000);
+          stuck = silent ? stuck + 1 : 0;
+          if (stuck >= 3 && id(face).get_mood() == kattio::MOOD_LISTEN) id(face).set_mood(kattio::MOOD_ERROR);
+          if (stuck >= 14) {
+            ESP_LOGE("kattio", "The media player is wedged; restarting");
+            App.safe_reboot();
+          }
   # Last resort for a background task that was never reported done (Home Assistant down, ...). Normally the
   # bridge stops a task after 10 min and the pi agent integration checks on it every 3 min, so this never fires.
   - interval: 30s
@@ -1340,9 +1382,20 @@ interval:
 
 # Why and when the box last restarted (crashes show up here)
 debug:
-  update_interval: 5min
+  update_interval: 15s
 
 sensor:
+  # Internal RAM headroom (the API connection drops when a run starts: is it memory?)
+  - platform: debug
+    free:
+      name: Heap free
+      entity_category: diagnostic
+    block:
+      name: Heap largest block
+      entity_category: diagnostic
+    min_free:
+      name: Heap minimum free
+      entity_category: diagnostic
   - platform: uptime
     name: Uptime
     entity_category: diagnostic

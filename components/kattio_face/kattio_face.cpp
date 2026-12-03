@@ -188,7 +188,7 @@ void KattioFace::sender_trampoline_(void *arg) {
   while (true) {
     xQueueReceive(self->tx_q_, &job, portMAX_DELAY);
     self->display_->draw_pixels_at(job.x, job.y, job.w, job.h, reinterpret_cast<const uint8_t *>(job.buf),
-                                   display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, true, 0, 0, 0);
+                                   display::COLOR_BITNESS_565, true);  // the display's own copy path (2026.11)
     xQueueSend(self->free_q_, &job.buf, portMAX_DELAY);
   }
 }
