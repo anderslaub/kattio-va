@@ -4,6 +4,19 @@ Where iteration 1 of [platform-roadmap.md](platform-roadmap.md) stands, for pick
 context. The plan, issue list and interfaces (I1–I8) are in the roadmap; the contracts are
 [contracts/tuning.md](contracts/tuning.md) and [contracts/trace.md](contracts/trace.md).
 
+## Read first (state after the real-voice tests, 2026-12-03)
+
+Next step: review [conversation-engine-plan.md](conversation-engine-plan.md) with the stronger model and recommend
+the path before any code.
+
+- **Open bug:** box 1 stays "listening" after every answer; the HA API connection drops as the next run starts.
+  Box 1 has **not** been rolled back (offered: commit `6f5921d`).
+- SYSTEM.md on minifoo is back to the user's pre-merge text (merged copy: `SYSTEM.md.merged-2026-12-03`).
+- The short-term memory note was corrected by hand (`.bak-2026-12-03`).
+- Kattio 0.3.1 (a notice waits while the box is busy) is pushed; the user updates it in HA.
+- Hamster skill: questions about hamsters are answered from the type list (pushed, deployed).
+- Worse recognition: cause untested (see the plan, section 3).
+
 ## Deployed
 
 | Part | Version | Where |

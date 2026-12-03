@@ -364,6 +364,8 @@ conversation). The hamsters runner sets `reported` only on true, and retries on 
 - Every value in [tuning.md](contracts/tuning.md) is read from the file.
 - Any conversation can be followed end to end in one trace.
 
+> **2026-12-03:** iterations 2+ are under review: see [conversation-engine-plan.md](conversation-engine-plan.md).
+
 ## 5. Iteration 2: neutral contracts
 - **Satellite control:** the `conversation_control` action replaces `pi_agent_*` everywhere. It is emitted by the
   voice layer, never by a backend.
