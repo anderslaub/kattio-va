@@ -23,6 +23,8 @@ sends one; a box says the spoken `text`.
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 from typing import Any
 from urllib.parse import quote
@@ -247,10 +249,29 @@ def _add_to_history(
     return mid
 
 
+# the box is listening (someone may be talking), thinking or answering: a notice now would cut that off
+BUSY_STATES = ("listening", "processing", "responding")
+WAIT_FREE_S = 20.0
+
+
+async def _async_wait_until_free(hass: HomeAssistant, satellite: str, max_s: float = WAIT_FREE_S, step: float = 0.25):
+    """The satellite's state once it is no longer listening, thinking or answering (at most max_s): starting a
+    conversation or an announcement on it ends the pipeline run that is on, with whatever the person was saying"""
+    waited = 0.0
+    state = hass.states.get(satellite)
+    while state is not None and state.state in BUSY_STATES and waited < max_s:
+        await asyncio.sleep(step)
+        waited += step
+        state = hass.states.get(satellite)
+    if waited:
+        _LOGGER.debug("Waited %.1f s for %s to be free before speaking", waited, satellite)
+    return state
+
+
 async def _async_say(hass: HomeAssistant, satellite: str, text: str, kind: str, expects_answer: bool) -> str | None:
     """Said on the voice box: a notice that expects an answer starts a conversation (the box listens for it), any
     other is announced. Returns how ("start_conversation" or "announce"), None when it could not be said"""
-    state = hass.states.get(satellite)
+    state = await _async_wait_until_free(hass, satellite)
     if state is None:
         return None
     listen = expects_answer and bool(int(state.attributes.get("supported_features", 0)) & 2)

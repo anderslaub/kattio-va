@@ -368,3 +368,19 @@ async def test_run_prompt_refuses_someone_unknown(hass: HomeAssistant, house) ->
         await hass.services.async_call(
             "kattio", "run_prompt", {"prompt": "x", "started_by": "person.nobody"}, blocking=True, return_response=True
         )
+
+
+async def test_a_notice_waits_while_the_box_is_listening(hass: HomeAssistant, house) -> None:
+    """Speaking on a box that is listening would end the person's turn: the notice waits until it is free"""
+    import asyncio
+
+    hass.states.async_set("assist_satellite.kattio_box_2", "listening", {"supported_features": 3})
+    task = hass.async_create_task(delivery.async_deliver(hass, OPTIONS, {
+        "kind": "task", "text": "Done.", "satellite_id": "assist_satellite.kattio_box_2", "person": "Anders",
+        "quiet_s": 10, "expects_answer": False,
+    }))
+    await asyncio.sleep(0.6)
+    assert not house["announce"]
+    hass.states.async_set("assist_satellite.kattio_box_2", "idle", {"supported_features": 3})
+    assert "box" in await asyncio.wait_for(task, 3)
+    assert house["announce"][0].data["message"] == "Done."
