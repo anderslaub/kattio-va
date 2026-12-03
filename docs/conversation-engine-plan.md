@@ -52,6 +52,17 @@ Recognition, checked in the source:
   trace and `decide_url`, so expect those to stop); (2) separately, flash box 1 with `6f5921d`. Echo cancellation
   can be switched off on the box for a third comparison.
 
+**The user's position (2026-12-03), to weigh in the review:** the issues iteration 1 tried to fix, and today's, all
+come from the strict turn-based pipeline. A mishearing would be easier to tune and recover from if a turn were not
+cut at the wrong point with Kattio already answering the misheard words, and interruptions would work much better.
+What follows from it for the design: the end of a turn must be **revisable**, not just better guessed:
+- the microphone and recognizer keep running after a guessed end;
+- an answer started early is dropped or held while the person goes on, and the words are joined and
+  re-recognised as one;
+- nothing enters the agent's history until the turn is settled (no cut-off fragments or misheard first halves);
+- talking over an answer is just more of the same stream, not a new run.
+The end-of-turn judgement itself is still needed; what changes is that a wrong one becomes cheap.
+
 ## 4. Constraints the user has decided
 
 - A new conversation engine lives **beside** Home Assistant's Assist, chosen per device; it does not replace it.
